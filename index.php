@@ -3,7 +3,13 @@
    CodeVault — single-file encrypted source hosting server (PHP + SQLite)
    ----------------------------------------------------------------------------
    Features : users, repos, browse/history/search, admin panel, diff-based
-              push/pull sync API, AES-256-GCM encryption at rest
+              push/pull sync API, AES-256-GCM encryption at rest,
+              web upload (files / folder / zip), apply .diff/.patch files,
+              edit in browser, revert a commit, restore a file version,
+              roll the repo back to any commit, ZIP download (also of any commit),
+              browse files at any commit, download with history (.sqlite), duplicate detection,
+              files up to 50 MB (big files travel outside the JSON),
+              small changes stored as diffs (full copy every 20th version)
    Requires : PHP 7.4+, ext pdo_sqlite, ext openssl
    Quickstart:
        php -S 0.0.0.0:8080 vault.php
@@ -22,8 +28,14 @@ define('SITE_NAME',      'CodeVault');
 define('DATA_DIR',       __DIR__ . '/data');
 define('ENC_KEY',        '');                 // optional: 64 hex chars (32 bytes).
                                               // empty = auto key in DATA_DIR/secret.key
-define('MAX_PUSH_BYTES', 25 * 1024 * 1024);   // max push payload
-define('MAX_FILE_BYTES', 4 * 1024 * 1024);    // max single file
+define('MAX_PUSH_BYTES', 25 * 1024 * 1024);   // max JSON push payload (big files travel separately, see ?a=blob)
+define('MAX_FILE_BYTES', 50 * 1024 * 1024);   // max single file (the client reads this from the server)
+define('INLINE_MAX_BYTES', 2 * 1024 * 1024);  // bigger files are sent / fetched on their own, not inside the JSON
+define('DIFF_MAX_BYTES', 4 * 1024 * 1024);    // no line diff is stored / shown for files bigger than this
+define('MAX_UPLOAD_BYTES', 200 * 1024 * 1024); // web upload total (php.ini post_max_size must allow it too)
+define('BIG_MEMORY', '1024M');                // memory_limit raised to this for big-file requests (if PHP allows)
+define('DELTA_MAX_BYTES', 1024 * 1024);       // a change whose diff is smaller than this is stored as just the diff
+define('KEYFRAME_EVERY', 20);                 // ... but every 20th version of a file is a full copy again
 define('SESSION_NAME',   'vaultsid');
 
 define('CSS', <<<'CSSEOT'
@@ -108,6 +120,22 @@ mark{background:var(--mark);color:var(--text);border-radius:3px;padding:0 1px}
 .stat{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px;text-align:center}
 .stat .n{font-size:20px;font-weight:700}
 footer.foot{color:var(--muted);font-size:12px;padding-bottom:26px}
+.btn.secondary,.btn.small.secondary{background:var(--panel2);border-color:var(--border);color:var(--text)}.btn.secondary:hover{background:#30363d}
+.repoactions form.inline{margin:0}
+.repoactions .btn{margin:2px 0}
+textarea.codearea{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;line-height:1.45;width:100%;max-width:100%;tab-size:4;white-space:pre;overflow:auto}
+.flash.warn{border-color:#d29922;background:rgba(210,153,34,.12)}
+.pill{display:inline-block;border-radius:20px;font-size:11.5px;padding:0 8px;border:1px solid}
+.pill.ok{color:var(--green);border-color:var(--green)}.pill.err{color:var(--red);border-color:var(--red)}
+.verbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;border:1px solid #d29922;background:rgba(210,153,34,.12);border-radius:6px;padding:8px 12px;margin:10px 0}
+td.acts{white-space:nowrap;text-align:right}
+td.acts form.inline,td.acts a{margin-left:6px}
+input[type=file]{color:var(--muted);max-width:100%}
+table.hunk td.ladd,table.hunk td.ldel,table.hunk td.lctx{width:1%;padding:0 4px;text-align:center}
+@media (max-width:640px){.navsearch{display:none}.navrow{height:auto;min-height:54px;flex-wrap:wrap;padding:8px 0;gap:8px}
+ .navlinks{white-space:normal;flex-wrap:wrap;gap:10px;margin-left:0}
+ table.list td,table.list th{padding:7px 8px}.panel.pad0{overflow-x:auto}
+ td.acts{white-space:normal;text-align:left}td.acts form.inline,td.acts a{display:inline-block;margin:2px 4px 2px 0}}
 CSSEOT
 );
 
@@ -221,6 +249,11 @@ function db(): PDO {
         INSERT OR IGNORE INTO settings (key, value) VALUES ('registration_open', '1');
         INSERT OR IGNORE INTO settings (key, value) VALUES ('notice', '');
         ");
+        $cols = array_column($pdo->query('PRAGMA table_info(file_versions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('base_id', $cols, true)) {
+            $pdo->exec('ALTER TABLE file_versions ADD COLUMN base_id INTEGER');          // NULL = full copy
+            $pdo->exec('ALTER TABLE file_versions ADD COLUMN chain INTEGER NOT NULL DEFAULT 0'); // diffs since the last full copy
+        }
     }
     return $pdo;
 }
@@ -242,28 +275,37 @@ function diff_split(string $s): array { return $s === '' ? [] : explode("\n", $s
 
 function diff_ops(string $old, string $new): array {
     $a = diff_split($old); $b = diff_split($new);
-    $n = count($a); $m = count($b);
+    $na = count($a); $nb = count($b);
+    // common start / end are kept as context without running the (quadratic) LCS over them
+    $pre = 0;
+    while ($pre < $na && $pre < $nb && $a[$pre] === $b[$pre]) $pre++;
+    $suf = 0;
+    while ($suf < $na - $pre && $suf < $nb - $pre && $a[$na - 1 - $suf] === $b[$nb - 1 - $suf]) $suf++;
+    $ops = [];
+    for ($i = 0; $i < $pre; $i++) $ops[] = [' ', $a[$i]];
+    $am = array_slice($a, $pre, $na - $pre - $suf); $bm = array_slice($b, $pre, $nb - $pre - $suf);
+    $n = count($am); $m = count($bm);
     if ($n * $m > 4000000) { // too big for LCS: naive replace
-        $ops = [];
-        foreach ($a as $l) $ops[] = ['-', $l];
-        foreach ($b as $l) $ops[] = ['+', $l];
-        return $ops;
-    }
-    $dp = [];
-    for ($i = 0; $i <= $n; $i++) $dp[$i] = array_fill(0, $m + 1, 0);
-    for ($i = $n - 1; $i >= 0; $i--) {
-        for ($j = $m - 1; $j >= 0; $j--) {
-            $dp[$i][$j] = ($a[$i] === $b[$j]) ? $dp[$i + 1][$j + 1] + 1 : max($dp[$i + 1][$j], $dp[$i][$j + 1]);
+        foreach ($am as $l) $ops[] = ['-', $l];
+        foreach ($bm as $l) $ops[] = ['+', $l];
+    } else {
+        $dp = [];
+        for ($i = 0; $i <= $n; $i++) $dp[$i] = array_fill(0, $m + 1, 0);
+        for ($i = $n - 1; $i >= 0; $i--) {
+            for ($j = $m - 1; $j >= 0; $j--) {
+                $dp[$i][$j] = ($am[$i] === $bm[$j]) ? $dp[$i + 1][$j + 1] + 1 : max($dp[$i + 1][$j], $dp[$i][$j + 1]);
+            }
         }
+        $i = 0; $j = 0;
+        while ($i < $n && $j < $m) {
+            if ($am[$i] === $bm[$j]) { $ops[] = [' ', $am[$i]]; $i++; $j++; }
+            elseif ($dp[$i + 1][$j] >= $dp[$i][$j + 1]) { $ops[] = ['-', $am[$i]]; $i++; }
+            else { $ops[] = ['+', $bm[$j]]; $j++; }
+        }
+        while ($i < $n) $ops[] = ['-', $am[$i++]];
+        while ($j < $m) $ops[] = ['+', $bm[$j++]];
     }
-    $ops = []; $i = 0; $j = 0;
-    while ($i < $n && $j < $m) {
-        if ($a[$i] === $b[$j]) { $ops[] = [' ', $a[$i]]; $i++; $j++; }
-        elseif ($dp[$i + 1][$j] >= $dp[$i][$j + 1]) { $ops[] = ['-', $a[$i]]; $i++; }
-        else { $ops[] = ['+', $b[$j]]; $j++; }
-    }
-    while ($i < $n) $ops[] = ['-', $a[$i++]];
-    while ($j < $m) $ops[] = ['+', $b[$j++]];
+    for ($i = $na - $suf; $i < $na; $i++) $ops[] = [' ', $a[$i]];
     return $ops;
 }
 
@@ -348,29 +390,49 @@ function parse_unified_diff(string $text): array {
     return $hunks;
 }
 
-function apply_unified_diff(string $original, array $hunks): array {
-    $orig = diff_split($original);
+/* Applies hunks bottom-up. $fuzz > 0 also looks up to that many lines away
+   for the hunk's text (like `patch` does when lines moved). $loose ignores a
+   trailing \r when comparing and gives added lines the file's line ending. */
+function hunks_apply(array $lines, array $hunks, int $fuzz = 0, bool $loose = false, bool $crlf = false): array {
     usort($hunks, function ($a, $b) {
         $pa = $a['old_count'] === 0 ? $a['old_start'] : $a['old_start'] - 1;
         $pb = $b['old_count'] === 0 ? $b['old_start'] : $b['old_start'] - 1;
         return $pb <=> $pa; // bottom-up so indexes stay valid
     });
-    $out = $orig;
+    $limit = count($lines);
     foreach ($hunks as $h) {
         $start = $h['old_count'] === 0 ? $h['old_start'] : $h['old_start'] - 1;
-        $pos = $start;
-        $seg = [];
-        foreach ($h['lines'] as [$t, $c]) {
-            if ($t === '+') { $seg[] = $c; continue; }
-            if ($pos >= count($orig) || $orig[$pos] !== $c) {
-                return ['ok' => false, 'error' => 'context mismatch at original line ' . ($pos + 1)];
+        $old = [];
+        foreach ($h['lines'] as [$t, $c]) if ($t !== '+') $old[] = $c;
+        $n = count($old); $found = -1;
+        for ($d = 0; $d <= $fuzz && $found < 0; $d++) {
+            foreach ($d === 0 ? [$start] : [$start - $d, $start + $d] as $p) {
+                if ($p < 0 || $p + $n > $limit) continue;
+                $ok = true;
+                for ($k = 0; $k < $n; $k++) {
+                    $x = $lines[$p + $k]; $y = $old[$k];
+                    if ($x !== $y && !($loose && rtrim($x, "\r") === rtrim($y, "\r"))) { $ok = false; break; }
+                }
+                if ($ok) { $found = $p; break; }
             }
-            if ($t === ' ') $seg[] = $c;
-            $pos++;
         }
-        array_splice($out, $start, $pos - $start, $seg);
+        if ($found < 0) return ['ok' => false, 'error' => 'context mismatch at original line ' . ($start + 1)];
+        $seg = []; $k = 0;
+        foreach ($h['lines'] as [$t, $c]) {
+            if ($t === ' ') { $seg[] = $lines[$found + $k]; $k++; }
+            elseif ($t === '-') $k++;
+            elseif (!$loose) $seg[] = $c;
+            else { $c = rtrim($c, "\r"); $seg[] = $crlf ? $c . "\r" : $c; }
+        }
+        array_splice($lines, $found, $n, $seg);
+        $limit = $found;
     }
-    return ['ok' => true, 'text' => implode("\n", $out)];
+    return ['ok' => true, 'lines' => $lines];
+}
+
+function apply_unified_diff(string $original, array $hunks, int $fuzz = 0): array {
+    $r = hunks_apply(diff_split($original), $hunks, $fuzz);
+    return $r['ok'] ? ['ok' => true, 'text' => implode("\n", $r['lines'])] : $r;
 }
 
 /* =========================== HELPERS ====================================== */
@@ -515,9 +577,25 @@ function repo_stats(int $repoId): array {
 }
 
 function file_content_at(int $versionId): ?string {
-    $v = one('SELECT content FROM file_versions WHERE id = ?', [$versionId]);
-    if ($v === null || $v['content'] === null) return null;
-    return dec_data($v['content']);
+    static $cache = [], $bytes = 0;                 // versions never change, so rebuilt ones can be reused
+    if (array_key_exists($versionId, $cache)) return $cache[$versionId];
+    $v = one('SELECT id, action, content, diff, base_id, sha FROM file_versions WHERE id = ?', [$versionId]);
+    if ($v === null || $v['action'] === 'delete') return null;
+    if ($v['base_id'] === null) {
+        if ($v['content'] === null) return null;
+        $out = dec_data($v['content']);
+    } else {
+        $base = file_content_at((int)$v['base_id']);   // at most KEYFRAME_EVERY steps back
+        $r = $base === null ? ['ok' => false, 'error' => 'base missing'] : apply_unified_diff($base, parse_unified_diff(dec_data($v['diff'])));
+        if (!$r['ok']) { error_log("CodeVault: can't rebuild version $versionId: " . $r['error']); return null; }
+        $out = $r['text'];
+        if ($v['sha'] !== null && hash('sha256', $out) !== $v['sha']) error_log("CodeVault: version $versionId rebuilt with a different sha256");
+    }
+    if (strlen($out) <= DIFF_MAX_BYTES) {
+        if ($bytes > 64 * 1048576 || count($cache) > 512) { $cache = []; $bytes = 0; }
+        $cache[$versionId] = $out; $bytes += strlen($out);
+    }
+    return $out;
 }
 
 /* ============================== API =======================================
@@ -557,12 +635,22 @@ function require_repo(string $full, ?array $u, string $mode): array {
     return $repo;
 }
 
-function store_version(int $repoId, string $commitHash, string $path, string $action, ?string $content, ?string $diff, ?string $sha, ?int $size): int {
-    q('INSERT INTO file_versions (repo_id,commit_hash,path,action,content,diff,sha,size,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+function store_version(int $repoId, string $commitHash, string $path, string $action, ?string $content, ?string $diff, ?string $sha, ?int $size,
+                       ?int $prevVid = null, ?string $old = null): int {
+    $baseId = null; $chain = 0;
+    if ($action === 'modify' && $prevVid !== null && $old !== null && $content !== null && $diff !== null
+        && strlen($diff) <= DELTA_MAX_BYTES && strlen($diff) < strlen($content) && !is_binary($content)) {
+        $prevChain = (int)val('SELECT chain FROM file_versions WHERE id = ?', [$prevVid]);
+        if ($prevChain + 1 < KEYFRAME_EVERY) {
+            $r = apply_unified_diff($old, parse_unified_diff($diff));      // must rebuild exactly, or keep a full copy
+            if ($r['ok'] && $r['text'] === $content) { $baseId = $prevVid; $chain = $prevChain + 1; }
+        }
+    }
+    q('INSERT INTO file_versions (repo_id,commit_hash,path,action,content,diff,sha,size,created_at,base_id,chain) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
       [$repoId, $commitHash, $path, $action,
-       $content === null ? null : enc_data($content),
+       ($content === null || $baseId !== null) ? null : enc_data($content),
        $diff === null ? null : enc_data($diff),
-       $sha, $size, time()]);
+       $sha, $size, time(), $baseId, $chain]);
     return (int)db()->lastInsertId();
 }
 
@@ -580,7 +668,7 @@ function apply_push_file(array $repo, array $f, string $commitHash): string {
 
     if ($action === 'create') {
         if ($row) throw new ApiError(409, "already exists: $path");
-        $content = b64d($f['content_b64'] ?? '');
+        $content = !empty($f['blob']) ? take_blob($GLOBALS['push_user'], $f) : b64d($f['content_b64'] ?? '');
         if (strlen($content) > MAX_FILE_BYTES) throw new ApiError(413, "too large: $path");
         $sha = hash('sha256', $content);
         if (!empty($f['new_sha']) && $f['new_sha'] !== $sha) throw new ApiError(400, "new_sha mismatch: $path");
@@ -598,13 +686,16 @@ function apply_push_file(array $repo, array $f, string $commitHash): string {
             $res = apply_unified_diff((string)$old, parse_unified_diff($f['diff']));
             if ($res['ok']) $new = $res['text']; else $patchErr = $res['error'];
         }
+        if ($new === null && !empty($f['blob'])) $new = take_blob($GLOBALS['push_user'], $f);
         if ($new === null && !empty($f['content_b64'])) $new = b64d($f['content_b64']);
         if ($new === null) throw new ApiError(400, "patch failed for $path ($patchErr) and no content_b64 fallback");
         if (strlen($new) > MAX_FILE_BYTES) throw new ApiError(413, "too large: $path");
         $sha = hash('sha256', $new);
         if (!empty($f['new_sha']) && $f['new_sha'] !== $sha) throw new ApiError(400, "result hash mismatch: $path");
-        $diffStore = !empty($f['diff']) ? $f['diff'] : make_unified_diff((string)$old, $new, $path);
-        $vid = store_version($repo['id'], $commitHash, $path, 'modify', $new, $diffStore, $sha, strlen($new));
+        $diffStore = !empty($f['diff']) ? $f['diff']
+                   : ((strlen((string)$old) > DIFF_MAX_BYTES || strlen($new) > DIFF_MAX_BYTES || is_binary((string)$old) || is_binary($new)) ? null
+                      : make_unified_diff((string)$old, $new, $path));
+        $vid = store_version($repo['id'], $commitHash, $path, 'modify', $new, $diffStore, $sha, strlen($new), (int)$row['version_id'], (string)$old);
         upsert_file($repo['id'], $path, $vid, $sha, strlen($new));
         return $path;
     }
@@ -621,6 +712,8 @@ function apply_push_file(array $repo, array $f, string $commitHash): string {
 
 function api_push(?array $u): void {
     if (!$u) api_err(401, 'auth required');
+    ensure_memory();
+    $GLOBALS['push_user'] = $u;
     $body = file_get_contents('php://input', false, null, 0, MAX_PUSH_BYTES + 1);
     if ($body === false || strlen($body) > MAX_PUSH_BYTES) api_err(413, 'payload too large');
     $p = json_decode($body, true);
@@ -632,7 +725,7 @@ function api_push(?array $u): void {
         if (count($files) > 5000) throw new ApiError(400, 'too many files in one push');
         $head = $repo['head_commit'];
         $base = $p['base_commit'] ?? null;
-        if ($base !== null && $base !== '' && $base !== $head) {
+        if ($base !== null && ($base === '' ? $head !== null : $base !== $head)) {
             throw new ApiError(409, 'base mismatch: server head is ' . ($head ?? 'null') . ' — pull and retry');
         }
         $message = str_cut(trim((string)($p['message'] ?? '')), 1000);
@@ -649,6 +742,7 @@ function api_push(?array $u): void {
             }
             q('UPDATE repos SET head_commit = ?, updated_at = ? WHERE id = ?', [$commitHash, time(), $repo['id']]);
             db()->commit();
+            foreach ($files as $f) if (!empty($f['blob']) && preg_match('/^[0-9a-f]{64}$/', (string)($f['new_sha'] ?? ''))) @unlink(blob_path($u, strtolower($f['new_sha'])));
             api_out(['ok' => true, 'commit' => $commitHash, 'applied' => $applied]);
         } catch (Throwable $e) {
             db()->rollBack();
@@ -661,6 +755,7 @@ function api_push(?array $u): void {
 
 function api_pull(?array $u): void {
     if (!$u) api_err(401, 'auth required');
+    ensure_memory();
     try {
         $repo = require_repo((string)($_GET['repo'] ?? ''), $u, 'view');
         $base = $_GET['base'] ?? null;
@@ -682,8 +777,10 @@ function api_pull(?array $u): void {
         $snapshot = !$baseCommit || count($chain) > 1000;
         $changes = [];
         if ($snapshot) {
-            foreach (all('SELECT f.*, fv.content FROM files f JOIN file_versions fv ON fv.id=f.version_id WHERE f.repo_id=? ORDER BY f.path', [$repo['id']]) as $fr) {
-                $changes[] = ['action' => 'create', 'path' => $fr['path'], 'content_b64' => base64_encode(dec_data($fr['content'])), 'new_sha' => $fr['sha']];
+            foreach (all('SELECT f.path, f.sha, f.size, f.version_id FROM files f WHERE f.repo_id=? ORDER BY f.path', [$repo['id']]) as $fr) {
+                $changes[] = (int)$fr['size'] > INLINE_MAX_BYTES
+                    ? ['action' => 'create', 'path' => $fr['path'], 'fetch' => true, 'size' => (int)$fr['size'], 'new_sha' => $fr['sha']]
+                    : ['action' => 'create', 'path' => $fr['path'], 'content_b64' => base64_encode((string)file_content_at((int)$fr['version_id'])), 'new_sha' => $fr['sha']];
             }
         } else {
             $hashes = array_column($chain, 'hash');
@@ -691,19 +788,24 @@ function api_pull(?array $u): void {
             $paths = all("SELECT DISTINCT path FROM file_versions WHERE repo_id = ? AND commit_hash IN ($ph)", array_merge([$repo['id']], $hashes));
             foreach ($paths as $pr) {
                 $path = $pr['path'];
-                $cur = one('SELECT f.*, fv.content AS cur_content FROM files f JOIN file_versions fv ON fv.id=f.version_id WHERE f.repo_id=? AND f.path=?', [$repo['id'], $path]);
+                $cur = one('SELECT f.* FROM files f WHERE f.repo_id=? AND f.path=?', [$repo['id'], $path]);
+                if ($cur !== null && (int)$cur['size'] > INLINE_MAX_BYTES) {     // big: the client downloads it on its own
+                    $changes[] = ['action' => 'modify', 'path' => $path, 'fetch' => true, 'size' => (int)$cur['size'], 'new_sha' => $cur['sha']];
+                    continue;
+                }
+                if ($cur !== null) $cur['cur_text'] = (string)file_content_at((int)$cur['version_id']);
                 $oldV = one('SELECT fv.* FROM file_versions fv JOIN commits c ON c.hash=fv.commit_hash
                              WHERE fv.repo_id=? AND fv.path=? AND c.id <= ? ORDER BY c.id DESC, fv.id DESC LIMIT 1',
                             [$repo['id'], $path, $baseCommit['id']]);
                 if ($cur === null) {
                     if ($oldV !== null) $changes[] = ['action' => 'delete', 'path' => $path];
-                } elseif ($oldV === null || $oldV['content'] === null) {
-                    $changes[] = ['action' => 'create', 'path' => $path, 'content_b64' => base64_encode(dec_data($cur['cur_content'])), 'new_sha' => $cur['sha']];
+                } elseif ($oldV === null || $oldV['action'] === 'delete') {
+                    $changes[] = ['action' => 'create', 'path' => $path, 'content_b64' => base64_encode($cur['cur_text']), 'new_sha' => $cur['sha']];
                 } else {
-                    $oldC = dec_data($oldV['content']);
-                    $newC = dec_data($cur['cur_content']);
+                    $oldC = (string)file_content_at((int)$oldV['id']);
+                    $newC = $cur['cur_text'];
                     if ($oldC === $newC) continue;
-                    if (is_binary($oldC) || is_binary($newC) || strlen($newC) > MAX_FILE_BYTES) {
+                    if (is_binary($oldC) || is_binary($newC) || strlen($oldC) > DIFF_MAX_BYTES || strlen($newC) > DIFF_MAX_BYTES) {
                         $changes[] = ['action' => 'create', 'path' => $path, 'content_b64' => base64_encode($newC), 'new_sha' => $cur['sha']];
                     } else {
                         $changes[] = ['action' => 'modify', 'path' => $path, 'diff' => make_unified_diff($oldC, $newC, $path), 'new_sha' => $cur['sha']];
@@ -712,7 +814,7 @@ function api_pull(?array $u): void {
             }
         }
         api_out([
-            'ok' => true, 'repo' => $repoFull, 'base' => $base, 'head' => $head, 'snapshot' => $snapshot,
+            'ok' => true, 'repo' => $repoFull, 'base' => $base, 'head' => $head, 'snapshot' => $snapshot, 'limits' => limits(),
             'commits' => array_map(function ($c) {
                 return ['hash' => $c['hash'], 'message' => $c['message'], 'author' => $c['author'], 'time' => (int)$c['created_at']];
             }, array_reverse($chain)),
@@ -729,12 +831,13 @@ function api_manifest(?array $u): void {
         foreach (all('SELECT path, sha, size FROM files WHERE repo_id = ? ORDER BY path', [$repo['id']]) as $f) {
             $files[] = ['path' => $f['path'], 'sha' => $f['sha'], 'size' => (int)$f['size']];
         }
-        api_out(['ok' => true, 'repo' => $repo['owner'] . '/' . $repo['name'], 'head' => $repo['head_commit'], 'files' => $files]);
+        api_out(['ok' => true, 'repo' => $repo['owner'] . '/' . $repo['name'], 'head' => $repo['head_commit'], 'files' => $files, 'limits' => limits()]);
     } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
 }
 
 function api_serve_file(?array $u): void {
     if (!$u) api_err(401, 'auth required');
+    ensure_memory();
     try {
         $repo = require_repo((string)($_GET['repo'] ?? ''), $u, 'view');
         $path = normalize_path($_GET['path'] ?? '');
@@ -757,8 +860,15 @@ function api_commit(?array $u): void {
         if (!$c) api_err(404, 'commit not found');
         $files = [];
         foreach (all('SELECT * FROM file_versions WHERE repo_id=? AND commit_hash=? ORDER BY path', [$repo['id'], $c['hash']]) as $v) {
-            $files[] = ['path' => $v['path'], 'action' => $v['action'],
-                        'diff' => $v['diff'] !== null ? dec_data($v['diff']) : null];
+            $f = ['path' => $v['path'], 'action' => $v['action'], 'version_id' => (int)$v['id'],
+                  'diff' => $v['diff'] !== null ? dec_data($v['diff']) : null, 'binary' => false];
+            if ($v['action'] !== 'delete' && $f['diff'] === null && (int)$v['size'] <= 262144) {
+                $txt = (string)file_content_at((int)$v['id']);
+                if (is_binary($txt)) $f['binary'] = true; else $f['text'] = $txt;
+            } elseif ($v['action'] !== 'delete' && $f['diff'] === null) {
+                $f['large'] = true; $f['size'] = (int)$v['size'];
+            }
+            $files[] = $f;
         }
         api_out(['ok' => true, 'commit' => ['hash' => $c['hash'], 'parent' => $c['parent'], 'message' => $c['message'],
                  'author' => $c['author'], 'time' => (int)$c['created_at']], 'files' => $files]);
@@ -771,7 +881,7 @@ function api_create_repo(?array $u): void {
     $p = json_decode((string)$body, true);
     if (!is_array($p)) api_err(400, 'invalid JSON');
     $name = trim((string)($p['name'] ?? ''));
-    if (!preg_match('/^[A-Za-z0-9._-]{1,64}$/', $name)) api_err(400, 'invalid name');
+    if (!preg_match('/^[A-Za-z0-9._-]{1,64}$/', $name) || $name === '.' || $name === '..') api_err(400, 'invalid name');
     try {
         q('INSERT INTO repos (owner_id,name,description,is_private,created_at,updated_at) VALUES (?,?,?,?,?,?)',
           [$u['id'], $name, str_cut(trim((string)($p['description'] ?? '')), 300), !empty($p['private']) ? 1 : 0, time(), time()]);
@@ -795,7 +905,7 @@ function run_api(): void {
     $a = $_GET['a'] ?? 'hello';
     if ($a === 'hello') {
         $u = api_user();
-        api_out(['ok' => true, 'server' => SITE_NAME, 'time' => time(), 'auth' => $u ? ['username' => $u['username']] : null]);
+        api_out(['ok' => true, 'server' => SITE_NAME, 'time' => time(), 'auth' => $u ? ['username' => $u['username']] : null, 'limits' => limits()]);
     }
     if ($a === 'push') { api_push(api_user()); return; }
     switch ($a) {
@@ -805,8 +915,498 @@ function run_api(): void {
         case 'pull':        api_pull(api_user()); break;
         case 'file':        api_serve_file(api_user()); break;
         case 'commit':      api_commit(api_user()); break;
+        case 'log':         api_log(api_user()); break;
+        case 'revert':      api_revert(api_user()); break;
+        case 'rollback':    api_rollback(api_user()); break;
+        case 'restore':     api_restore(api_user()); break;
+        case 'apply_patch': api_apply_patch(api_user()); break;
+        case 'archive':     api_archive(api_user()); break;
+        case 'blob':        api_blob(api_user()); break;
         default:            api_err(400, 'unknown action');
     }
+}
+
+/* ===================== EDITING, PATCHES & REVERT ===========================
+   One commit engine for the web pages and the API: commit_changes() takes
+   [path => new content | null (= delete)] and writes a normal commit (same
+   tables and format as a client push). So everything done on the web shows up
+   in History, comes down with a client Pull, and can itself be reverted.
+=========================================================================== */
+
+function current_tree(int $repoId): array {          // path => row (sha, size, version_id)
+    $t = [];
+    foreach (all('SELECT path, sha, size, version_id FROM files WHERE repo_id = ?', [$repoId]) as $r) $t[$r['path']] = $r;
+    return $t;
+}
+
+function tree_at(int $repoId, int $commitId): array { // files right after commit $commitId: path => version id
+    $t = [];
+    foreach (all('SELECT fv.id, fv.path, fv.action FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
+                  WHERE fv.repo_id = ? AND c.repo_id = ? AND c.id <= ? ORDER BY c.id, fv.id', [$repoId, $repoId, $commitId]) as $v) {
+        if ($v['action'] === 'delete') unset($t[$v['path']]); else $t[$v['path']] = (int)$v['id'];
+    }
+    return $t;
+}
+
+function commit_changes(array $repo, array $u, string $message, array $changes): array {
+    $message = str_cut(trim($message), 1000);
+    if ($message === '') $message = 'update';
+    $own = !db()->inTransaction();
+    if ($own) db()->beginTransaction();
+    try {
+        $head = val('SELECT head_commit FROM repos WHERE id = ?', [$repo['id']]);
+        $cur = current_tree((int)$repo['id']);
+        $hash = bin2hex(random_bytes(20)); $now = time(); $applied = []; $started = false;
+        ksort($changes, SORT_STRING);
+        foreach ($changes as $path => $content) {
+            $path = normalize_path((string)$path);
+            if ($path === '') throw new ApiError(400, 'invalid path');
+            $row = $cur[$path] ?? null;
+            if ($content === null) {
+                if (!$row) continue;
+                $act = 'delete';
+            } else {
+                $content = (string)$content;
+                if (strlen($content) > MAX_FILE_BYTES) throw new ApiError(413, "too large: $path (max " . fmt_bytes(MAX_FILE_BYTES) . ')');
+                $sha = hash('sha256', $content);
+                if ($row && $row['sha'] === $sha) continue;          // unchanged
+                $act = $row ? 'modify' : 'create';
+            }
+            if (!$started) {
+                q('INSERT INTO commits (repo_id,hash,parent,user_id,message,created_at) VALUES (?,?,?,?,?,?)',
+                  [$repo['id'], $hash, $head, $u['id'], $message, $now]);
+                $started = true;
+            }
+            if ($act === 'delete') {
+                store_version((int)$repo['id'], $hash, $path, 'delete', null, null, null, null);
+                q('DELETE FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
+            } elseif ($act === 'create') {
+                $vid = store_version((int)$repo['id'], $hash, $path, 'create', $content, null, $sha, strlen($content));
+                upsert_file((int)$repo['id'], $path, $vid, $sha, strlen($content));
+            } else {
+                $old = (string)file_content_at((int)$row['version_id']);
+                $diff = (is_binary($old) || is_binary($content) || strlen($old) > DIFF_MAX_BYTES || strlen($content) > DIFF_MAX_BYTES) ? null : make_unified_diff($old, $content, $path);
+                $vid = store_version((int)$repo['id'], $hash, $path, 'modify', $content, $diff, $sha, strlen($content), (int)$row['version_id'], $old);
+                upsert_file((int)$repo['id'], $path, $vid, $sha, strlen($content));
+            }
+            $applied[] = ['path' => $path, 'action' => $act];
+        }
+        if ($started) q('UPDATE repos SET head_commit = ?, updated_at = ? WHERE id = ?', [$hash, $now, $repo['id']]);
+        if ($own) db()->commit();
+        return ['commit' => $started ? $hash : null, 'applied' => $applied];
+    } catch (Throwable $e) {
+        if ($own && db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
+}
+
+function tree_rows(int $repoId, int $commitId): array {  // like the files table, for the state after a commit
+    $rows = [];
+    foreach (tree_at($repoId, $commitId) as $p => $vid) {
+        $v = one('SELECT size, sha FROM file_versions WHERE id = ?', [$vid]);
+        $rows[] = ['path' => $p, 'size' => (int)$v['size'], 'sha' => $v['sha'], 'version_id' => $vid];
+    }
+    usort($rows, function ($a, $b) { return strcasecmp($a['path'], $b['path']); });
+    return $rows;
+}
+
+function build_zip(array $repo, ?array $at): string {        // returns a temp file path
+    ensure_memory();
+    $tmp = tempnam(sys_get_temp_dir(), 'cvz');
+    $z = new ZipArchive();
+    $z->open($tmp, ZipArchive::OVERWRITE);
+    $rows = $at ? tree_rows((int)$repo['id'], (int)$at['id'])
+                : all('SELECT path, version_id FROM files WHERE repo_id = ? ORDER BY path', [$repo['id']]);
+    foreach ($rows as $f) $z->addFromString($f['path'], (string)file_content_at((int)$f['version_id']));
+    if ($z->numFiles === 0) $z->addFromString('EMPTY.txt', "No files at this point.\n");
+    $z->close();
+    return $tmp;
+}
+
+function send_zip(string $tmp, string $name): void {
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="' . preg_replace('/[^A-Za-z0-9._-]/', '_', $name) . '.zip"');
+    header('Content-Length: ' . filesize($tmp));
+    readfile($tmp);
+    @unlink($tmp);
+    exit;
+}
+
+function api_archive(?array $u): void {                // ?a=archive&repo=&at=HASH (optional) -> zip
+    if (!$u) api_err(401, 'auth required');
+    if (!class_exists('ZipArchive')) api_err(501, 'needs the PHP zip extension');
+    try {
+        $repo = require_repo((string)($_GET['repo'] ?? ''), $u, 'view');
+        $at = ($_GET['at'] ?? '') !== '' ? find_commit($repo, (string)$_GET['at']) : null;
+        send_zip(build_zip($repo, $at), $repo['name'] . ($at ? '-' . substr($at['hash'], 0, 8) : ''));
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+/* ---- big files: sent and fetched on their own, not inside the JSON ----
+   Client: POST ?a=blob&repo=R&sha=S with the raw bytes (one file), then a push
+   entry {"action":"create"|"modify","path":..,"new_sha":S,"blob":true}.
+   Pull: files over INLINE_MAX_BYTES come as {"fetch":true,"size":..} and the
+   client downloads them with ?a=file. */
+
+function ensure_memory(string $want = BIG_MEMORY): void {
+    $cur = ini_get('memory_limit');
+    if ($cur === false || $cur === '-1') return;
+    $bytes = function ($v) { $v = trim((string)$v); $n = (int)$v; $u = strtolower(substr($v, -1));
+                             return $u === 'g' ? $n << 30 : ($u === 'm' ? $n << 20 : ($u === 'k' ? $n << 10 : $n)); };
+    if ($bytes($cur) < $bytes($want)) @ini_set('memory_limit', $want);
+}
+
+function blob_dir(): string {
+    $d = DATA_DIR . '/incoming';
+    if (!is_dir($d)) @mkdir($d, 0750, true);
+    return $d;
+}
+
+function blob_path(array $u, string $sha): string { return blob_dir() . '/' . (int)$u['id'] . '-' . $sha; }
+
+function api_blob(?array $u): void {
+    if (!$u) api_err(401, 'auth required');
+    try {
+        $repo = require_repo((string)($_GET['repo'] ?? ''), $u, 'push');
+        unset($repo);
+        $sha = strtolower((string)($_GET['sha'] ?? ''));
+        if (!preg_match('/^[0-9a-f]{64}$/', $sha)) throw new ApiError(400, 'sha must be the sha256 hex of the file');
+        $len = (int)($_SERVER['CONTENT_LENGTH'] ?? -1);
+        if ($len > MAX_FILE_BYTES) throw new ApiError(413, 'file too large (max ' . fmt_bytes(MAX_FILE_BYTES) . ')');
+        foreach (glob(blob_dir() . '/*') ?: [] as $old) if (filemtime($old) < time() - 86400) @unlink($old);   // stale uploads
+        $dest = blob_path($u, $sha);
+        $tmp = $dest . '.part' . bin2hex(random_bytes(4));
+        $in = fopen('php://input', 'rb'); $out = fopen($tmp, 'wb');
+        $h = hash_init('sha256'); $n = 0;
+        while (!feof($in)) {
+            $chunk = fread($in, 1 << 20);
+            if ($chunk === false) break;
+            $n += strlen($chunk);
+            if ($n > MAX_FILE_BYTES) { fclose($in); fclose($out); @unlink($tmp); throw new ApiError(413, 'file too large (max ' . fmt_bytes(MAX_FILE_BYTES) . ')'); }
+            hash_update($h, $chunk); fwrite($out, $chunk);
+        }
+        fclose($in); fclose($out);
+        if (hash_final($h) !== $sha) { @unlink($tmp); throw new ApiError(400, 'upload damaged: sha256 does not match'); }
+        rename($tmp, $dest);
+        api_out(['ok' => true, 'sha' => $sha, 'size' => $n]);
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+function take_blob(array $u, array $f): string {      // content of a push entry sent with ?a=blob
+    $sha = strtolower((string)($f['new_sha'] ?? ''));
+    $p = preg_match('/^[0-9a-f]{64}$/', $sha) ? blob_path($u, $sha) : '';
+    if ($p === '' || !is_file($p)) throw new ApiError(400, 'blob not uploaded: ' . ($f['path'] ?? '?') . ' (send it with ?a=blob first)');
+    $c = (string)file_get_contents($p);
+    if (hash('sha256', $c) !== $sha) throw new ApiError(400, 'blob damaged: ' . ($f['path'] ?? '?'));
+    return $c;
+}
+
+function limits(): array {
+    return ['max_file_bytes' => MAX_FILE_BYTES, 'max_push_bytes' => MAX_PUSH_BYTES, 'inline_max_bytes' => INLINE_MAX_BYTES];
+}
+
+function find_commit(array $repo, string $hash): array {
+    $c = one('SELECT * FROM commits WHERE repo_id = ? AND hash = ?', [$repo['id'], $hash]);
+    if (!$c) throw new ApiError(404, 'commit not found');
+    return $c;
+}
+
+/* Revert = undo just what that commit changed, on top of the current files.
+   A file changed again later gets the reverse of that commit's diff applied
+   to its current text; if that doesn't fit, it is reported as a conflict and
+   nothing is committed. */
+function revert_plan(array $repo, string $hash): array {
+    $rid = (int)$repo['id'];
+    $c = find_commit($repo, $hash);
+    $before = tree_at($rid, (int)$c['id'] - 1);
+    $cur = current_tree($rid);
+    $changes = []; $conflicts = [];
+    foreach (all('SELECT * FROM file_versions WHERE repo_id = ? AND commit_hash = ? ORDER BY id', [$rid, $c['hash']]) as $v) {
+        $p = $v['path'];
+        $after = $v['action'] === 'delete' ? null : file_content_at((int)$v['id']);
+        $prior = isset($before[$p]) ? file_content_at($before[$p]) : null;
+        $now   = isset($cur[$p]) ? file_content_at((int)$cur[$p]['version_id']) : null;
+        if ($now === $after) { $changes[$p] = $prior; continue; }        // untouched since: put it back
+        if ($now === $prior) continue;                                    // already undone
+        if ($after !== null && $prior !== null && $now !== null && !is_binary($now) && !is_binary($after) && !is_binary($prior)
+            && max(strlen($now), strlen($after), strlen($prior)) <= DIFF_MAX_BYTES) {
+            $res = apply_unified_diff($now, parse_unified_diff(make_unified_diff($after, $prior, $p)), 50);
+            if ($res['ok']) { $changes[$p] = $res['text']; continue; }
+        }
+        $conflicts[] = $p;
+    }
+    return ['commit' => $c, 'changes' => $changes, 'conflicts' => $conflicts];
+}
+
+function rollback_plan(array $repo, string $hash): array {      // whole repo back to the state after $hash
+    $rid = (int)$repo['id'];
+    $c = find_commit($repo, $hash);
+    $target = tree_at($rid, (int)$c['id']);
+    $changes = [];
+    foreach (current_tree($rid) as $p => $row) if (!isset($target[$p])) $changes[$p] = null;
+    foreach ($target as $p => $vid) {
+        $cur = one('SELECT sha FROM files WHERE repo_id = ? AND path = ?', [$rid, $p]);
+        if ($cur && $cur['sha'] === val('SELECT sha FROM file_versions WHERE id = ?', [$vid])) continue;
+        $changes[$p] = (string)file_content_at($vid);
+    }
+    return ['commit' => $c, 'changes' => $changes];
+}
+
+function version_row(array $repo, int $vid): array {
+    $v = one('SELECT fv.*, c.id AS cid, c.message FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
+              WHERE fv.id = ? AND fv.repo_id = ?', [$vid, $repo['id']]);
+    if (!$v) throw new ApiError(404, 'version not found');
+    return $v;
+}
+
+/* ---- standard patch files (diff -u, git diff, svn diff ...) ---- */
+
+function patch_path(string $p): ?string {
+    $p = rtrim($p, "\r");
+    if (($t = strpos($p, "\t")) !== false) $p = substr($p, 0, $t);   // "--- file<TAB>2024-01-01 ..."
+    $p = trim($p);
+    if (strlen($p) >= 2 && $p[0] === '"' && substr($p, -1) === '"') $p = stripcslashes(substr($p, 1, -1));
+    return ($p === '' || $p === '/dev/null') ? null : $p;
+}
+
+function patch_parse(string $text): array {
+    $L = explode("\n", $text); $n = count($L);
+    $files = []; $f = -1; $h = -1;
+    $entry = function () { return ['old' => null, 'new' => null, 'hunks' => [], 'binary' => false, 'git' => false, 'minus' => false]; };
+    for ($i = 0; $i < $n; $i++) {
+        $line = $L[$i];
+        if ($f >= 0 && $h >= 0) {
+            $hk = &$files[$f]['hunks'][$h];
+            if ($hk['oc'] < $hk['old_count'] || $hk['nc'] < $hk['new_count']) {
+                $t = $line === '' ? ' ' : $line[0];              // blank line = stripped empty context line
+                if ($t === ' ' || $t === '+' || $t === '-') {
+                    $hk['lines'][] = [$t, (string)substr($line, 1)];
+                    if ($t !== '+') $hk['oc']++;
+                    if ($t !== '-') $hk['nc']++;
+                    unset($hk); continue;
+                }
+            }
+            if ($line !== '' && $line[0] === '\\') {               // "\ No newline at end of file"
+                $last = end($hk['lines']);
+                if ($last) { if ($last[0] !== '+') $hk['old_nonl'] = true; if ($last[0] !== '-') $hk['new_nonl'] = true; }
+                unset($hk); continue;
+            }
+            unset($hk);
+        }
+        $l = rtrim($line, "\r");
+        if (strncmp($l, 'diff --git ', 11) === 0) {
+            $files[] = $entry(); $f = count($files) - 1; $h = -1; $files[$f]['git'] = true;
+            if (preg_match('#^diff --git "?(a/.+?)"? "?(b/.+?)"?$#', $l, $m)) { $files[$f]['old'] = $m[1]; $files[$f]['new'] = $m[2]; }
+            continue;
+        }
+        if ($f >= 0 && $h < 0 && $files[$f]['git']) {
+            if (strncmp($l, 'new file mode', 13) === 0)     { $files[$f]['old'] = null; continue; }
+            if (strncmp($l, 'deleted file mode', 17) === 0) { $files[$f]['new'] = null; continue; }
+            if (strncmp($l, 'rename from ', 12) === 0)      { $files[$f]['old'] = 'a/' . substr($l, 12); continue; }
+            if (strncmp($l, 'rename to ', 10) === 0)        { $files[$f]['new'] = 'b/' . substr($l, 10); continue; }
+            if (strncmp($l, 'Binary files ', 13) === 0 || $l === 'GIT binary patch') { $files[$f]['binary'] = true; continue; }
+        }
+        if (strncmp($l, '--- ', 4) === 0 && $i + 1 < $n && strncmp($L[$i + 1], '+++ ', 4) === 0) {
+            if ($f < 0 || $h >= 0 || $files[$f]['minus']) { $files[] = $entry(); $f = count($files) - 1; $h = -1; }
+            $files[$f]['old'] = patch_path(substr($l, 4));
+            $files[$f]['new'] = patch_path(substr($L[$i + 1], 4));
+            $files[$f]['minus'] = true; $i++;
+            continue;
+        }
+        if ($f >= 0 && preg_match('/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/', $l, $m)) {
+            $files[$f]['hunks'][] = [
+                'old_start' => (int)$m[1], 'old_count' => (isset($m[2]) && $m[2] !== '') ? (int)$m[2] : 1,
+                'new_start' => (int)$m[3], 'new_count' => (isset($m[4]) && $m[4] !== '') ? (int)$m[4] : 1,
+                'lines' => [], 'oc' => 0, 'nc' => 0, 'old_nonl' => false, 'new_nonl' => false,
+            ];
+            $h = count($files[$f]['hunks']) - 1;
+        }
+        // anything else (index lines, mode lines, commit text, "Only in ...") is ignored
+    }
+    return $files;
+}
+
+/* "a/src/x.c" -> the repo path: git diffs drop the a/ b/ prefix; plain diffs
+   use the path as-is if it exists, else with its first folder dropped. */
+function patch_resolve(?string $p, bool $git, array $exists, string $into): ?string {
+    if ($p === null) return null;
+    $p = str_replace('\\', '/', $p);
+    $cands = [];
+    $strip1 = strpos($p, '/') !== false ? substr($p, strpos($p, '/') + 1) : $p;
+    if ($git) $cands[] = $strip1;
+    else { $cands[] = $p; $cands[] = $strip1; }
+    $pre = $into !== '' ? $into . '/' : '';
+    foreach ($cands as $c) { $n = normalize_path($pre . $c); if ($n !== '' && isset($exists[$n])) return $n; }
+    $pick = ($git || preg_match('#^[ab]/#', $p)) ? $strip1 : $p;
+    $n = normalize_path($pre . $pick);
+    return $n === '' ? '' : $n;
+}
+
+function patch_plan(array $repo, string $text, string $into = ''): array {
+    $entries = patch_parse($text);
+    $tree = current_tree((int)$repo['id']);
+    $work = [];                                                     // path => content|null after earlier entries
+    foreach ($tree as $p => $r) $work[$p] = false;                  // false = not loaded yet
+    $get = function (string $p) use (&$work, $tree) {
+        if (!array_key_exists($p, $work)) return null;
+        if ($work[$p] === false) $work[$p] = (string)file_content_at((int)$tree[$p]['version_id']);
+        return $work[$p];
+    };
+    $out = []; $changes = []; $ok = true;
+    foreach ($entries as $e) {
+        $exists = array_filter($work, function ($v) { return $v !== null; });
+        $old = patch_resolve($e['old'], $e['git'], $exists, $into);
+        $new = patch_resolve($e['new'], $e['git'], $exists, $into);
+        if ($old === null && $new === null) continue;
+        $r = ['path' => $new ?? $old, 'from' => null, 'action' => 'modify', 'error' => '', 'before' => null, 'after' => null];
+        if ($old === '' || $new === '') { $r['error'] = 'invalid path in patch'; }
+        elseif ($e['binary']) { $r['error'] = 'binary patch: upload the file itself instead'; }
+        elseif ($old === null) {
+            $r['action'] = 'create';
+            if ($get($new) !== null) $r['error'] = 'already exists';
+            else {
+                $lines = []; $nonl = false;
+                foreach ($e['hunks'] as $hk) { foreach ($hk['lines'] as [$t, $c]) if ($t === '+') $lines[] = $c; if ($hk['new_nonl']) $nonl = true; }
+                $r['after'] = $lines ? implode("\n", $lines) . ($nonl ? '' : "\n") : '';
+            }
+        } elseif ($new === null) {
+            $r['action'] = 'delete';
+            if (($r['before'] = $get($old)) === null) $r['error'] = 'not in the repository';
+        } else {
+            if ($old !== $new) { $r['action'] = 'rename'; $r['from'] = $old; }
+            $cur = $get($old);
+            if ($cur === null) $r['error'] = 'not in the repository';
+            elseif (is_binary($cur)) $r['error'] = 'binary file: upload the file itself instead';
+            elseif ($old !== $new && $get($new) !== null) $r['error'] = 'rename target already exists';
+            else {
+                $r['before'] = $cur;
+                $lines = $cur === '' ? [] : explode("\n", $cur);
+                $nl = $cur === '' || substr($cur, -1) === "\n";
+                if ($cur !== '' && $nl) array_pop($lines);
+                $cr = 0; foreach ($lines as $x) if (substr($x, -1) === "\r") $cr++;
+                $res = hunks_apply($lines, $e['hunks'], 60, true, $lines && $cr * 2 > count($lines));
+                if (!$res['ok']) $r['error'] = $res['error'] . ' (the file is different from what the patch expects)';
+                else {
+                    $newNl = $nl; $sawNew = false;
+                    foreach ($e['hunks'] as $hk) { if ($hk['new_nonl']) { $newNl = false; $sawNew = true; } }
+                    if (!$sawNew) foreach ($e['hunks'] as $hk) if ($hk['old_nonl']) $newNl = true;
+                    $r['after'] = $res['lines'] ? implode("\n", $res['lines']) . ($newNl ? "\n" : '') : '';
+                }
+            }
+        }
+        if ($r['error'] === '') {
+            if ($r['action'] === 'delete') { $work[$old] = null; $changes[$old] = null; }
+            else {
+                if ($r['action'] === 'rename') { $work[$old] = null; $changes[$old] = null; }
+                $work[$r['path']] = $r['after']; $changes[$r['path']] = $r['after'];
+            }
+        } else $ok = false;
+        $out[] = $r;
+    }
+    return ['ok' => $ok && $out, 'files' => $out, 'changes' => $changes,
+            'error' => $out ? '' : 'No changes found. Expected a unified diff (lines starting with ---, +++ and @@).'];
+}
+
+/* ========================= API: history & revert ========================== */
+
+function api_body(): array {
+    $body = file_get_contents('php://input', false, null, 0, MAX_PUSH_BYTES + 1);
+    if ($body === false || strlen($body) > MAX_PUSH_BYTES) api_err(413, 'payload too large');
+    $p = json_decode((string)$body, true);
+    if (!is_array($p)) api_err(400, 'invalid JSON');
+    return $p;
+}
+
+function api_log(?array $u): void {                 // ?a=log&repo=&limit=  (&path= for one file's versions)
+    if (!$u) api_err(401, 'auth required');
+    try {
+        $repo = require_repo((string)($_GET['repo'] ?? ''), $u, 'view');
+        $limit = max(1, min(500, (int)($_GET['limit'] ?? 100)));
+        $path = normalize_path($_GET['path'] ?? '');
+        if ($path !== '') {
+            $curVid = (int)val('SELECT version_id FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
+            $rows = all('SELECT fv.id, fv.action, fv.sha, fv.size, c.hash, c.message, c.created_at, u.username AS author
+                         FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash LEFT JOIN users u ON u.id = c.user_id
+                         WHERE fv.repo_id = ? AND fv.path = ? ORDER BY fv.id DESC LIMIT ' . $limit, [$repo['id'], $path]);
+            api_out(['ok' => true, 'path' => $path, 'versions' => array_map(function ($v) use ($curVid) {
+                return ['version_id' => (int)$v['id'], 'action' => $v['action'], 'sha' => $v['sha'], 'size' => $v['size'] === null ? null : (int)$v['size'],
+                        'commit' => $v['hash'], 'message' => $v['message'], 'author' => $v['author'], 'time' => (int)$v['created_at'],
+                        'current' => (int)$v['id'] === $curVid];
+            }, $rows)]);
+        }
+        $rows = all('SELECT c.*, u.username AS author, (SELECT COUNT(*) FROM file_versions fv WHERE fv.repo_id = c.repo_id AND fv.commit_hash = c.hash) AS nfiles
+                     FROM commits c LEFT JOIN users u ON u.id = c.user_id WHERE c.repo_id = ? ORDER BY c.id DESC LIMIT ' . $limit, [$repo['id']]);
+        api_out(['ok' => true, 'head' => $repo['head_commit'], 'commits' => array_map(function ($c) {
+            return ['hash' => $c['hash'], 'parent' => $c['parent'], 'message' => $c['message'], 'author' => $c['author'],
+                    'time' => (int)$c['created_at'], 'files' => (int)$c['nfiles']];
+        }, $rows)]);
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+function api_commit_result(array $res, string $nothing): void {
+    api_out(['ok' => true, 'commit' => $res['commit'], 'applied' => $res['applied'], 'message' => $res['commit'] ? '' : $nothing]);
+}
+
+function api_revert(?array $u): void {               // POST {repo, commit, message?}
+    if (!$u) api_err(401, 'auth required');
+    $p = api_body();
+    try {
+        $repo = require_repo((string)($p['repo'] ?? ''), $u, 'push');
+        $plan = revert_plan($repo, (string)($p['commit'] ?? ''));
+        if ($plan['conflicts']) {
+            http_response_code(409); header('Content-Type: application/json');
+            echo json_encode(['ok' => false, 'error' => 'changed again later, revert by hand: ' . implode(', ', $plan['conflicts']), 'conflicts' => $plan['conflicts']]);
+            exit;
+        }
+        $msg = trim((string)($p['message'] ?? '')) ?: revert_message($plan['commit']);
+        api_commit_result(commit_changes($repo, $u, $msg, $plan['changes']), 'nothing to revert (already undone)');
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+function api_rollback(?array $u): void {             // POST {repo, commit}
+    if (!$u) api_err(401, 'auth required');
+    $p = api_body();
+    try {
+        $repo = require_repo((string)($p['repo'] ?? ''), $u, 'push');
+        $plan = rollback_plan($repo, (string)($p['commit'] ?? ''));
+        $msg = trim((string)($p['message'] ?? '')) ?: 'Roll back to ' . substr($plan['commit']['hash'], 0, 8);
+        api_commit_result(commit_changes($repo, $u, $msg, $plan['changes']), 'already at that state');
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+function api_restore(?array $u): void {              // POST {repo, version_id}
+    if (!$u) api_err(401, 'auth required');
+    $p = api_body();
+    try {
+        $repo = require_repo((string)($p['repo'] ?? ''), $u, 'push');
+        $v = version_row($repo, (int)($p['version_id'] ?? 0));
+        $content = $v['action'] === 'delete' ? null : file_content_at((int)$v['id']);
+        $msg = trim((string)($p['message'] ?? '')) ?: 'Restore ' . $v['path'] . ' from ' . substr($v['commit_hash'], 0, 8);
+        api_commit_result(commit_changes($repo, $u, $msg, [$v['path'] => $content]), 'file is already that version');
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+function api_apply_patch(?array $u): void {          // POST {repo, patch, message?, folder?, dry_run?}
+    if (!$u) api_err(401, 'auth required');
+    $p = api_body();
+    try {
+        $repo = require_repo((string)($p['repo'] ?? ''), $u, 'push');
+        $plan = patch_plan($repo, (string)($p['patch'] ?? ''), normalize_path((string)($p['folder'] ?? '')));
+        $files = array_map(function ($r) { return ['path' => $r['path'], 'from' => $r['from'], 'action' => $r['action'], 'error' => $r['error']]; }, $plan['files']);
+        if (!$plan['ok']) {
+            http_response_code(409); header('Content-Type: application/json');
+            echo json_encode(['ok' => false, 'error' => $plan['error'] ?: 'patch does not apply', 'files' => $files]);
+            exit;
+        }
+        if (!empty($p['dry_run'])) api_out(['ok' => true, 'dry_run' => true, 'files' => $files]);
+        $res = commit_changes($repo, $u, trim((string)($p['message'] ?? '')) ?: 'Apply patch', $plan['changes']);
+        api_out(['ok' => true, 'commit' => $res['commit'], 'applied' => $res['applied'], 'files' => $files]);
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
+}
+
+function revert_message(array $c): string {
+    $m = trim(strtok((string)$c['message'], "\n"));
+    return 'Revert "' . str_cut($m, 80) . '" (' . substr($c['hash'], 0, 8) . ')';
 }
 
 /* ========================= FIRST-RUN INSTALLER ============================ */
@@ -1060,13 +1660,13 @@ function view_new_repo(): void {
     page_foot();
 }
 
-function breadcrumbs(string $owner, string $name, string $path): void {
-    echo '<div class="crumbs"><a href="' . e(url('repo', ['name' => "$owner/$name"])) . '">' . e($owner . '/' . $name) . '</a>';
+function breadcrumbs(string $owner, string $name, string $path, array $extra = []): void {
+    echo '<div class="crumbs"><a href="' . e(url('repo', ['name' => "$owner/$name"] + $extra)) . '">' . e($owner . '/' . $name) . '</a>';
     if ($path !== '') {
         $acc = '';
         foreach (explode('/', $path) as $seg) {
             $acc = $acc === '' ? $seg : $acc . '/' . $seg;
-            echo ' / <a href="' . e(url('repo', ['name' => "$owner/$name", 'path' => $acc])) . '">' . e($seg) . '</a>';
+            echo ' / <a href="' . e(url('repo', ['name' => "$owner/$name", 'path' => $acc] + $extra)) . '">' . e($seg) . '</a>';
         }
     }
     echo '</div>';
@@ -1080,16 +1680,31 @@ function view_repo(): void {
     $full = $repo['owner'] . '/' . $repo['name'];
     $path = normalize_path($_GET['path'] ?? '');
     $rows = all('SELECT path,size,sha,version_id FROM files WHERE repo_id = ? ORDER BY path COLLATE NOCASE', [$repo['id']]);
+    $at = null; $extra = [];
+    if (($_GET['at'] ?? '') !== '') {                 // the repository as it was right after an older commit
+        $at = one('SELECT c.*, u.username FROM commits c LEFT JOIN users u ON u.id = c.user_id WHERE c.repo_id = ? AND c.hash = ?', [$repo['id'], (string)$_GET['at']]);
+        if (!$at) not_found();
+        $extra = ['at' => $at['hash']];
+        $rows = tree_rows((int)$repo['id'], (int)$at['id']);
+    }
     $fileRow = null;
     foreach ($rows as $fr) if ($fr['path'] === $path) { $fileRow = $fr; break; }
 
     page_head($full);
     echo '<div class="repohead"><h1>' . e($full) . ($repo['is_private'] ? ' <span class="badge">private</span>' : '') . '</h1>';
     if ($repo['description'] !== '') echo '<div class="desc">' . e($repo['description']) . '</div>';
+    $here = $fileRow !== null ? (strpos($path, '/') !== false ? dirname($path) : '') : $path;
     echo '<div class="repoactions">'
        . '<a class="btn small" href="' . e(url('history', ['name' => $full])) . '">History</a> '
-       . '<a class="btn small" href="' . e(url('search', ['name' => $full])) . '">Search</a> ';
+       . '<a class="btn small" href="' . e(url('search', ['name' => $full])) . '">Search</a> '
+       . (class_exists('ZipArchive') ? '<a class="btn small secondary" href="' . e(url('zip', ['name' => $full])) . '">Download ZIP</a> ' : '')
+       . '<a class="btn small secondary" href="' . e(url('export', ['name' => $full])) . '" title="One .sqlite file with every commit and every version of every file">Download with history</a> ';
+    $nd = count(dup_groups((int)$repo['id']));
+    if ($nd) echo '<a class="btn small secondary" href="' . e(url('dups', ['name' => $full])) . '">Duplicates (' . $nd . ')</a> ';
     if (can_push($repo, $u)) {
+        echo '<a class="btn small" href="' . e(url('upload', ['name' => $full, 'path' => $here])) . '">Upload files</a> '
+           . '<a class="btn small" href="' . e(url('edit', ['name' => $full, 'path' => $here, 'new' => 1])) . '">New file</a> '
+           . '<a class="btn small" href="' . e(url('patch', ['name' => $full])) . '">Apply patch</a> ';
         echo '<form method="post" action="?r=repo_toggle" class="inline">' . csrf_field()
            . '<input type="hidden" name="name" value="' . e($full) . '">'
            . '<button class="btn small" type="submit">' . ($repo['is_private'] ? 'Make public' : 'Make private') . '</button></form> '
@@ -1106,10 +1721,40 @@ function view_repo(): void {
        . "\nRepository : " . e($full) . "\nAuth       : your username + API key (Account settings)</pre></details>";
     echo '</div>';
 
-    breadcrumbs($repo['owner'], $repo['name'], $path);
+    breadcrumbs($repo['owner'], $repo['name'], $path, $extra);
 
-    if ($fileRow !== null) {
-        render_file($fileRow, $path, $full);
+    if ($at) {
+        $isHead = $at['hash'] === $repo['head_commit'];
+        echo '<div class="verbar">Files as they were at commit <a href="' . e(url('commit', ['name' => $full, 'hash' => $at['hash']])) . '"><code>'
+           . e(substr($at['hash'], 0, 8)) . '</code></a> &ldquo;' . e(str_cut(strtok((string)$at['message'], "\n"), 80)) . '&rdquo; &middot; '
+           . e($at['username'] ?? '?') . ' &middot; ' . date('Y-m-d H:i', (int)$at['created_at']) . ($isHead ? ' &middot; <strong>this is the latest commit</strong>' : '')
+           . ' <a class="btn small secondary" href="' . e(url('repo', ['name' => $full, 'path' => $path])) . '">Back to latest</a>'
+           . ' <a class="btn small secondary" href="' . e(url('commit', ['name' => $full, 'hash' => $at['hash']])) . '">Changes in this commit</a>'
+           . (class_exists('ZipArchive') ? ' <a class="btn small" href="' . e(url('zip', ['name' => $full, 'at' => $at['hash']])) . '">Download ZIP of this state</a>' : '')
+           . ((!$isHead && can_push($repo, $u)) ? ' ' . post_button('rollback', ['name' => $full, 'hash' => $at['hash']], 'Roll back repo to here', 'btn small danger',
+                 'Put ALL files back the way they were after this commit? Later commits stay in History and can be restored.') : '')
+           . '</div>';
+        if ($fileRow !== null) render_file($fileRow, $path, $full, null, (int)$fileRow['version_id']);
+        else { render_dir($rows, $path, $full, $extra); if ($path === '') render_readme($repo, $rows); }
+        page_foot();
+        return;
+    }
+
+    $vid = (int)($_GET['v'] ?? 0);
+    if ($vid > 0) {
+        $v = one('SELECT fv.*, c.created_at AS ctime FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
+                  WHERE fv.id = ? AND fv.repo_id = ? AND fv.path = ?', [$vid, $repo['id'], $path]);
+        if (!$v || $v['action'] === 'delete') { echo '<div class="panel muted">That version has no content (deleted).</div>'; page_foot(); return; }
+        $isCur = $fileRow !== null && (int)$fileRow['version_id'] === $vid;
+        echo '<div class="verbar">Version from commit <a href="' . e(url('commit', ['name' => $full, 'hash' => $v['commit_hash']])) . '"><code>'
+           . e(substr($v['commit_hash'], 0, 8)) . '</code></a> &middot; ' . date('Y-m-d H:i', (int)$v['ctime'])
+           . ($isCur ? ' &middot; <strong>this is the current version</strong>' : '')
+           . ' <a class="btn small secondary" href="' . e(url('repo', ['name' => $full, 'path' => $path])) . '">Current version</a>'
+           . ((!$isCur && can_push($repo, $u)) ? ' ' . post_button('restore', ['name' => $full, 'vid' => $vid], 'Restore this version', 'btn small', 'Make this the current version of ' . $path . '? (saved as a new commit)') : '')
+           . '</div>';
+        render_file(['version_id' => $vid, 'size' => $v['size'], 'sha' => $v['sha']], $path, $full, null, $vid);
+    } elseif ($fileRow !== null) {
+        render_file($fileRow, $path, $full, can_push($repo, $u) ? $repo : null);
     } else {
         render_dir($rows, $path, $full);
         if ($path === '') render_readme($repo, $rows);
@@ -1117,7 +1762,7 @@ function view_repo(): void {
     page_foot();
 }
 
-function render_dir(array $rows, string $path, string $full): void {
+function render_dir(array $rows, string $path, string $full, array $extra = []): void {
     $prefix = $path === '' ? '' : $path . '/';
     $dirs = []; $files = [];
     foreach ($rows as $fr) {
@@ -1130,14 +1775,14 @@ function render_dir(array $rows, string $path, string $full): void {
     echo '<div class="panel pad0"><table class="list"><tbody>';
     if ($path !== '') {
         $up = dirname($path); if ($up === '.') $up = '';
-        echo '<tr><td colspan="3"><a href="' . e(url('repo', ['name' => $full, 'path' => $up])) . '">..</a></td></tr>';
+        echo '<tr><td colspan="3"><a href="' . e(url('repo', ['name' => $full, 'path' => $up] + $extra)) . '">..</a></td></tr>';
     }
     foreach (array_keys($dirs) as $d) {
         $p = $prefix . $d;
-        echo '<tr><td class="icon">&#128193;</td><td><a href="' . e(url('repo', ['name' => $full, 'path' => $p])) . '">' . e($d) . '/</a></td><td></td></tr>';
+        echo '<tr><td class="icon">&#128193;</td><td><a href="' . e(url('repo', ['name' => $full, 'path' => $p] + $extra)) . '">' . e($d) . '/</a></td><td></td></tr>';
     }
     foreach ($files as $fp => $fr) {
-        echo '<tr><td class="icon">&#128196;</td><td><a href="' . e(url('repo', ['name' => $full, 'path' => $fp])) . '">' . e(basename($fp)) . '</a></td>'
+        echo '<tr><td class="icon">&#128196;</td><td><a href="' . e(url('repo', ['name' => $full, 'path' => $fp] + $extra)) . '">' . e(basename($fp)) . '</a></td>'
            . '<td class="num">' . fmt_bytes((int)$fr['size']) . '</td></tr>';
     }
     if (!$dirs && !$files) echo '<tr><td colspan="3" class="muted">Empty repository. Push via the API to add files.</td></tr>';
@@ -1156,11 +1801,15 @@ function render_readme(array $repo, array $rows): void {
     }
 }
 
-function render_file(array $fileRow, string $path, string $full): void {
+function render_file(array $fileRow, string $path, string $full, ?array $editRepo = null, int $vid = 0): void {
     $content = file_content_at((int)$fileRow['version_id']);
     if ($content === null) { echo '<div class="panel">File content unavailable.</div>'; return; }
-    echo '<div class="filemeta"><a class="btn small" href="' . e(url('raw', ['name' => $full, 'path' => $path])) . '">Raw</a> '
+    $editable = $editRepo !== null && !is_binary($content) && strlen($content) <= 1048576;
+    echo '<div class="filemeta"><a class="btn small" href="' . e(url('raw', ['name' => $full, 'path' => $path] + ($vid ? ['v' => $vid] : []))) . '">Raw</a> '
        . '<a class="btn small" href="' . e(url('history', ['name' => $full, 'path' => $path])) . '">File history</a> '
+       . ($editable ? '<a class="btn small" href="' . e(url('edit', ['name' => $full, 'path' => $path])) . '">Edit</a> ' : '')
+       . ($editRepo !== null ? '<a class="btn small secondary" href="' . e(url('upload', ['name' => $full, 'path' => strpos($path, '/') !== false ? dirname($path) : ''])) . '">Upload new version</a> '
+                             . post_button('file_delete', ['name' => $full, 'path' => $path], 'Delete', 'btn small danger', 'Delete ' . $path . '? (you can restore it from History)') . ' ' : '')
        . '<span class="meta">' . fmt_bytes((int)$fileRow['size']) . ' &middot; sha256 <code>' . e(substr((string)$fileRow['sha'], 0, 16)) . '&hellip;</code></span></div>';
     if (is_binary($content)) { echo '<div class="panel muted">Binary file &mdash; use Raw to download.</div>'; return; }
     if (strlen($content) > 1048576) { echo '<div class="panel muted">File too large to display &mdash; use Raw.</div>'; return; }
@@ -1174,10 +1823,13 @@ function render_file(array $fileRow, string $path, string $full): void {
 }
 
 function serve_raw(): void {
+    ensure_memory();
     $repo = resolve_repo($_GET['name'] ?? '');
     if (!$repo || !can_view($repo, current_user())) not_found();
     $path = normalize_path($_GET['path'] ?? '');
-    $f = one('SELECT * FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
+    $vid = (int)($_GET['v'] ?? 0);
+    $f = $vid > 0 ? one('SELECT id AS version_id FROM file_versions WHERE id = ? AND repo_id = ? AND path = ?', [$vid, $repo['id'], $path])
+                  : one('SELECT * FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
     if (!$f) not_found();
     $content = file_content_at((int)$f['version_id']);
     if ($content === null) not_found();
@@ -1193,29 +1845,47 @@ function view_history(): void {
     if (!$repo || !can_view($repo, current_user())) not_found();
     $full = $repo['owner'] . '/' . $repo['name'];
     $path = normalize_path($_GET['path'] ?? '');
+    $owner = can_push($repo, current_user());
     page_head('History · ' . $full);
     breadcrumbs($repo['owner'], $repo['name'], $path);
+    if ($owner) echo '<p class="muted">' . ($path !== '' ? '"Restore" makes that version the current one.' : '"Roll back to here" puts every file back the way it was after that commit.')
+                    . ' Both are saved as a new commit, so they can be undone too.</p>';
     echo '<div class="panel pad0"><table class="list"><tbody>';
     $rows = [];
     if ($path !== '') {
+        $curVid = (int)val('SELECT version_id FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
         $rows = all('SELECT fv.id, fv.action, fv.created_at, c.hash, c.message, u.username
                      FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
                      LEFT JOIN users u ON u.id = c.user_id
                      WHERE fv.repo_id = ? AND fv.path = ? ORDER BY fv.id DESC LIMIT 200', [$repo['id'], $path]);
-        echo '<tr><th colspan="4">History of ' . e($path) . '</th></tr>';
+        echo '<tr><th colspan="5">History of ' . e($path) . '</th></tr>';
         foreach ($rows as $v) {
+            $acts = '';
+            if ($v['action'] !== 'delete') {
+                $acts .= '<a class="btn small secondary" href="' . e(url('repo', ['name' => $full, 'path' => $path, 'v' => $v['id']])) . '">View</a>';
+                if ((int)$v['id'] === $curVid) $acts .= ' <span class="badge">current</span>';
+                elseif ($owner) $acts .= post_button('restore', ['name' => $full, 'vid' => $v['id']], 'Restore', 'btn small', 'Make this the current version of ' . $path . '?');
+            }
             echo '<tr><td><a href="' . e(url('commit', ['name' => $full, 'hash' => $v['hash']])) . '"><code>' . e(substr($v['hash'], 0, 8)) . '</code></a></td>'
                . '<td>' . e($v['message']) . '</td><td>' . e($v['username'] ?? '?') . '</td>'
-               . '<td class="num">' . timeago((int)$v['created_at']) . ' <span class="badge">' . e($v['action']) . '</span></td></tr>';
+               . '<td class="num">' . timeago((int)$v['created_at']) . ' <span class="badge">' . e($v['action']) . '</span></td>'
+               . '<td class="acts">' . $acts . '</td></tr>';
         }
     } else {
         $rows = all('SELECT c.*, u.username FROM commits c LEFT JOIN users u ON u.id = c.user_id
                      WHERE c.repo_id = ? ORDER BY c.id DESC LIMIT 200', [$repo['id']]);
-        echo '<tr><th colspan="4">Commits</th></tr>';
-        foreach ($rows as $c) {
+        echo '<tr><th colspan="5">Commits</th></tr>';
+        foreach ($rows as $i => $c) {
+            $acts = '<a class="btn small secondary" href="' . e(url('repo', ['name' => $full, 'at' => $c['hash']])) . '">Browse</a>';
+            if ($owner) {
+                $acts .= post_button('revert', ['name' => $full, 'hash' => $c['hash']], 'Revert', 'btn small secondary', 'Undo the changes of this one commit? (saved as a new commit)');
+                if ($i > 0) $acts .= post_button('rollback', ['name' => $full, 'hash' => $c['hash']], 'Roll back to here', 'btn small danger',
+                                                'Put ALL files back the way they were after this commit? Later commits stay in History and can be restored.');
+                else $acts .= ' <span class="badge">latest</span>';
+            }
             echo '<tr><td><a href="' . e(url('commit', ['name' => $full, 'hash' => $c['hash']])) . '"><code>' . e(substr($c['hash'], 0, 8)) . '</code></a></td>'
                . '<td>' . e($c['message']) . '</td><td>' . e($c['username'] ?? '?') . '</td>'
-               . '<td class="num">' . timeago((int)$c['created_at']) . '</td></tr>';
+               . '<td class="num">' . timeago((int)$c['created_at']) . '</td><td class="acts">' . $acts . '</td></tr>';
         }
     }
     if (!$rows) echo '<tr><td class="muted">No commits yet.</td></tr>';
@@ -1262,18 +1932,38 @@ function view_commit(): void {
     echo '<div class="panel"><h1><code>' . e(substr($c['hash'], 0, 10)) . '</code></h1>'
        . '<div>' . e($c['message']) . '</div>'
        . '<div class="meta">' . e($c['username'] ?? '?') . ' &middot; ' . date('Y-m-d H:i', (int)$c['created_at'])
-       . ' &middot; parent <code>' . e(substr((string)$c['parent'], 0, 10)) . '</code></div></div>';
+       . ' &middot; parent <code>' . e(substr((string)$c['parent'], 0, 10)) . '</code></div>';
+    echo '<div class="repoactions"><a class="btn small" href="' . e(url('repo', ['name' => $full, 'at' => $c['hash']])) . '">Browse files at this commit</a> '
+       . (class_exists('ZipArchive') ? '<a class="btn small secondary" href="' . e(url('zip', ['name' => $full, 'at' => $c['hash']])) . '">Download ZIP of this state</a>' : '')
+       . '</div>';
+    if (can_push($repo, current_user())) {
+        echo '<div class="repoactions">'
+           . post_button('revert', ['name' => $full, 'hash' => $c['hash']], 'Revert this commit', 'btn small', 'Undo the changes of this commit? (saved as a new commit)') . ' '
+           . post_button('rollback', ['name' => $full, 'hash' => $c['hash']], 'Roll back repo to here', 'btn small danger',
+                         'Put ALL files back the way they were after this commit? Later commits stay in History and can be restored.')
+           . '</div>';
+    }
+    echo '</div>';
     $vers = all('SELECT * FROM file_versions WHERE repo_id = ? AND commit_hash = ? ORDER BY path', [$repo['id'], $c['hash']]);
     foreach ($vers as $v) {
-        echo '<div class="panel pad0"><div class="filehead"><code>' . e($v['path']) . '</code> <span class="badge">' . e($v['action']) . '</span></div>';
-        if ($v['action'] === 'delete') {
-            $prev = one('SELECT content FROM file_versions WHERE repo_id = ? AND path = ? AND id < ? AND content IS NOT NULL ORDER BY id DESC LIMIT 1',
+        echo '<div class="panel pad0"><div class="filehead"><code>' . e($v['path']) . '</code> <span class="badge">' . e($v['action']) . '</span>'
+           . ($v['action'] !== 'delete' ? ' <a class="mini" href="' . e(url('repo', ['name' => $full, 'path' => $v['path'], 'v' => $v['id']])) . '">view file</a>' : '') . '</div>';
+        $big = $v['action'] !== 'delete' && $v['diff'] === null && (int)$v['size'] > 1048576;
+        $vc = ($v['action'] !== 'delete' && !$big) ? (string)file_content_at((int)$v['id']) : '';
+        if ($big) {
+            echo '<div class="muted pad">Large file, ' . fmt_bytes((int)$v['size']) . ' (too big to show here: use "view file" / Raw).</div>';
+        } elseif ($v['action'] !== 'delete' && is_binary($vc)) {
+            echo '<div class="muted pad">Binary file, ' . fmt_bytes(strlen($vc)) . '.</div>';
+        } elseif ($v['action'] === 'delete') {
+            $prev = one('SELECT id, size FROM file_versions WHERE repo_id = ? AND path = ? AND id < ? AND action != \'delete\' ORDER BY id DESC LIMIT 1',
                         [$repo['id'], $v['path'], $v['id']]);
-            echo $prev ? content_block(dec_data($prev['content']), 'delbg') : '<div class="muted pad">Deleted.</div>';
+            if ($prev && (int)$prev['size'] > 1048576) $prev = null;      // large: just say deleted
+            $pc = $prev ? (string)file_content_at((int)$prev['id']) : '';
+            echo ($prev && !is_binary($pc)) ? content_block($pc, 'delbg') : '<div class="muted pad">Deleted.</div>';
         } elseif ($v['diff'] !== null) {
             echo diff_html(dec_data($v['diff']));
         } else {
-            echo content_block(dec_data($v['content']), 'addbg');
+            echo content_block($vc, 'addbg');
         }
         echo '</div>';
     }
@@ -1314,11 +2004,11 @@ function view_search(): void {
         }
         $hits = 0; $shown = 0;
         foreach ($repos as $rp) {
-            $files = all('SELECT f.path, f.size, fv.content FROM files f JOIN file_versions fv ON fv.id = f.version_id
+            $files = all('SELECT f.path, f.size, f.version_id FROM files f
                           WHERE f.repo_id = ? AND f.size < 524288 ORDER BY f.path', [$rp['id']]);
             $repoHits = '';
             foreach ($files as $f) {
-                $c = dec_data($f['content']);
+                $c = (string)file_content_at((int)$f['version_id']);
                 if ($c === '' || is_binary($c)) continue;
                 $fileHits = '';
                 foreach (explode("\n", $c) as $i => $line) {
@@ -1361,6 +2051,391 @@ function view_settings(): void {
     page_foot();
 }
 
+/* ---- web: upload, patch, edit, revert ---- */
+
+function owner_repo(string $full): array {
+    $repo = resolve_repo($full);
+    if (!$repo || !can_push($repo, current_user())) not_found();
+    return $repo;
+}
+
+function repo_full(array $repo): string { return $repo['owner'] . '/' . $repo['name']; }
+
+function after_commit(array $repo, array $res, string $nothing): void {
+    if ($res['commit'] === null) { flash($nothing, 'err'); redirect(url('repo', ['name' => repo_full($repo)])); }
+    $n = count($res['applied']);
+    flash('Saved as commit ' . substr($res['commit'], 0, 8) . " ($n file" . ($n === 1 ? '' : 's') . '). Changed your mind? Use "Revert this commit" below.');
+    redirect(url('commit', ['name' => repo_full($repo), 'hash' => $res['commit']]));
+}
+
+function upload_err_text(int $e): string {
+    switch ($e) {
+        case UPLOAD_ERR_INI_SIZE: case UPLOAD_ERR_FORM_SIZE: return 'bigger than the server upload limit (' . ini_get('upload_max_filesize') . ')';
+        case UPLOAD_ERR_PARTIAL: return 'upload interrupted';
+        default: return 'upload failed (error ' . $e . ')';
+    }
+}
+
+function skip_upload_path(string $p): bool {
+    return (bool)preg_match('#(^|/)(\.git|\.vault|__MACOSX)(/|$)#', $p) || basename($p) === '.DS_Store';
+}
+
+function do_upload(): void {
+    ensure_memory();
+    $repo = owner_repo($_POST['name'] ?? '');
+    $back = url('upload', ['name' => repo_full($repo), 'path' => $_POST['dir'] ?? '']);
+    $rawDir = trim((string)($_POST['dir'] ?? ''));
+    $dir = normalize_path($rawDir);
+    if ($rawDir !== '' && $dir === '') { flash('Invalid folder name.', 'err'); redirect($back); }
+    $pre = $dir === '' ? '' : $dir . '/';
+    $unzip = !empty($_POST['unzip']) && class_exists('ZipArchive');
+    $changes = []; $errs = []; $total = 0;
+    $add = function (string $rel, string $data) use (&$changes, &$errs, &$total, $pre) {
+        $p = normalize_path($pre . $rel);
+        if ($p === '') { $errs[] = $rel . ': invalid name'; return; }
+        if (skip_upload_path($p)) return;
+        if (strlen($data) > MAX_FILE_BYTES) { $errs[] = $p . ': bigger than ' . fmt_bytes(MAX_FILE_BYTES); return; }
+        $total += strlen($data);
+        $changes[$p] = $data;
+    };
+    foreach (['files', 'folder'] as $field) {
+        if (empty($_FILES[$field]['name'])) continue;
+        $F = $_FILES[$field];
+        foreach ((array)$F['name'] as $k => $name) {
+            $err = (int)((array)$F['error'])[$k];
+            if ($err === UPLOAD_ERR_NO_FILE) continue;
+            if ($err !== UPLOAD_ERR_OK) { $errs[] = $name . ': ' . upload_err_text($err); continue; }
+            $tmp = ((array)$F['tmp_name'])[$k];
+            if (!is_uploaded_file($tmp)) continue;
+            $rel = ($field === 'folder' && isset($F['full_path'])) ? (string)((array)$F['full_path'])[$k] : (string)$name;
+            if ($unzip && preg_match('/\.zip$/i', $name)) {
+                $z = new ZipArchive();
+                if ($z->open($tmp) !== true) { $errs[] = $name . ': not a valid zip'; continue; }
+                for ($i = 0; $i < $z->numFiles; $i++) {
+                    $st = $z->statIndex($i);
+                    if (!$st || substr($st['name'], -1) === '/') continue;
+                    if ($st['size'] > MAX_FILE_BYTES) { $errs[] = $st['name'] . ': bigger than ' . fmt_bytes(MAX_FILE_BYTES); continue; }
+                    if ($total + $st['size'] > MAX_UPLOAD_BYTES) { $errs[] = 'zip too big in total'; break; }
+                    $add($st['name'], (string)$z->getFromIndex($i));
+                }
+                $z->close();
+            } else {
+                $add($rel, (string)file_get_contents($tmp));
+            }
+            if ($total > MAX_UPLOAD_BYTES) { $errs[] = 'more than ' . fmt_bytes(MAX_UPLOAD_BYTES) . ' in one upload'; break 2; }
+        }
+    }
+    if ($errs && ($total > MAX_UPLOAD_BYTES || !$changes)) { flash('Nothing uploaded: ' . implode('; ', array_slice($errs, 0, 8)), 'err'); redirect($back); }
+    if (!$changes) { flash('Choose at least one file.', 'err'); redirect($back); }
+    if ($errs) flash('Skipped: ' . implode('; ', array_slice($errs, 0, 8)), 'err');
+    // duplicate detection: same content already somewhere else in the repo
+    $moved = !empty($_POST['moved']);
+    $bySha = [];
+    foreach (current_tree((int)$repo['id']) as $p => $row) if ((int)$row['size'] > 0) $bySha[$row['sha']][] = $p;
+    $dupNotes = []; $movedList = [];
+    foreach ($changes as $p => $data) {
+        if ($data === null || $data === '') continue;
+        foreach ($bySha[hash('sha256', $data)] ?? [] as $other) {
+            if ($other === $p || array_key_exists($other, $changes)) continue;
+            if ($moved && basename($other) === basename($p)) { $changes[$other] = null; $movedList[] = "$other → $p"; }
+            else $dupNotes[] = "$p = $other";
+        }
+    }
+    $msg = trim((string)($_POST['message'] ?? '')) ?: ($movedList ? 'Move ' : 'Upload ') . (count($changes) - count($movedList) === 1 ? array_keys(array_filter($changes, function ($v) { return $v !== null; }))[0] : (count($changes) - count($movedList)) . ' files');
+    if ($movedList) flash('Moved (old copy removed): ' . implode('; ', array_slice($movedList, 0, 10)));
+    if ($dupNotes) flash('Duplicate content: ' . implode('; ', array_slice($dupNotes, 0, 10)) . (count($dupNotes) > 10 ? ' …' : '')
+                       . '. See "Duplicates" on the repository page.', 'warn');
+    try { $res = commit_changes($repo, current_user(), $msg, $changes); }
+    catch (ApiError $e) { flash($e->getMessage(), 'err'); redirect($back); }
+    after_commit($repo, $res, 'Nothing changed: the uploaded files are identical to what is already there.');
+}
+
+function view_upload(): void {
+    $repo = owner_repo($_GET['name'] ?? '');
+    $full = repo_full($repo);
+    $dir = normalize_path($_GET['path'] ?? '');
+    page_head('Upload · ' . $full);
+    breadcrumbs($repo['owner'], $repo['name'], $dir);
+    echo '<div class="panel"><h1>Upload files</h1>'
+       . '<form method="post" action="?r=upload" enctype="multipart/form-data">' . csrf_field()
+       . '<input type="hidden" name="name" value="' . e($full) . '">'
+       . '<label>Into folder <input name="dir" value="' . e($dir) . '" placeholder="(top level)"></label>'
+       . '<label>Files <input type="file" name="files[]" multiple></label>'
+       . '<label>or a whole folder <input type="file" name="folder[]" webkitdirectory directory multiple></label>'
+       . (class_exists('ZipArchive') ? '<label class="chk"><input type="checkbox" name="unzip" value="1"> Unpack .zip files into the folder</label>' : '')
+       . '<label class="chk"><input type="checkbox" name="moved" value="1"> Moved files: if a file I upload is already in the repo under the same name in another folder, with the same content, remove the old copy</label>'
+       . '<label>Commit message <input name="message" placeholder="Upload files"></label>'
+       . '<button class="btn" type="submit">Upload</button></form>'
+       . '<p class="muted">Files with the same name are replaced (the old version stays in History and can be restored). '
+       . 'Limits: ' . fmt_bytes(MAX_FILE_BYTES) . ' per file; the server accepts ' . e(ini_get('upload_max_filesize')) . ' per file and '
+       . e(ini_get('post_max_size')) . ' per upload (php.ini). .git, .vault and __MACOSX folders are skipped.</p></div>';
+    page_foot();
+}
+
+function patch_text_from_post(): string {
+    $t = (string)($_POST['patch'] ?? '');
+    if (!empty($_FILES['patchfile']['tmp_name']) && is_uploaded_file($_FILES['patchfile']['tmp_name'])) {
+        $t = (string)file_get_contents($_FILES['patchfile']['tmp_name']);
+    }
+    return $t;
+}
+
+function view_patch(?array $plan = null, string $text = '', string $msg = '', string $folder = ''): void {
+    $repo = owner_repo($_REQUEST['name'] ?? '');
+    $full = repo_full($repo);
+    page_head('Apply patch · ' . $full);
+    breadcrumbs($repo['owner'], $repo['name'], '');
+    if ($plan !== null) {
+        echo '<div class="panel"><h1>Check result</h1>';
+        if ($plan['error'] !== '') echo '<div class="flash err">' . e($plan['error']) . '</div>';
+        foreach ($plan['files'] as $f) {
+            $label = $f['action'] === 'rename' ? $f['from'] . ' → ' . $f['path'] : $f['path'];
+            echo '<div class="panel pad0"><div class="filehead"><code>' . e($label) . '</code> <span class="badge">' . e($f['action']) . '</span> '
+               . ($f['error'] === '' ? '<span class="pill ok">applies</span>' : '<span class="pill err">' . e($f['error']) . '</span>') . '</div>';
+            if ($f['error'] === '') {
+                if ($f['action'] === 'delete') echo '<div class="muted pad">File will be deleted.</div>';
+                elseif (strlen((string)$f['after']) <= 400000 && strlen((string)$f['before']) <= 400000)
+                    echo diff_html(make_unified_diff((string)$f['before'], (string)$f['after'], $f['path']));
+            }
+            echo '</div>';
+        }
+        if ($plan['ok']) {
+            echo '<form method="post" action="?r=patch">' . csrf_field()
+               . '<input type="hidden" name="name" value="' . e($full) . '"><input type="hidden" name="act" value="apply">'
+               . '<input type="hidden" name="folder" value="' . e($folder) . '">'
+               . '<textarea name="patch" hidden>' . "\n" . e($text) . '</textarea>'
+               . '<label>Commit message <input name="message" value="' . e($msg) . '" placeholder="Apply patch"></label>'
+               . '<button class="btn" type="submit">Apply and commit</button></form>';
+        } else {
+            echo '<p class="muted">Nothing was changed. Fix the patch (or pull the latest files before making it) and check again.</p>';
+        }
+        echo '</div>';
+    }
+    echo '<div class="panel"><h1>Apply a patch / diff</h1>'
+       . '<form method="post" action="?r=patch" enctype="multipart/form-data">' . csrf_field()
+       . '<input type="hidden" name="name" value="' . e($full) . '"><input type="hidden" name="act" value="check">'
+       . '<label>Patch file (.diff / .patch) <input type="file" name="patchfile" accept=".diff,.patch,.txt,text/*"></label>'
+       . '<label>or paste it <textarea name="patch" rows="12" class="codearea" placeholder="--- a/file.c&#10;+++ b/file.c&#10;@@ -1,3 +1,3 @@">' . "\n" . e($plan === null ? '' : $text) . '</textarea></label>'
+       . '<label>Paths in the patch are relative to folder <input name="folder" value="' . e($folder) . '" placeholder="(top level)"></label>'
+       . '<label>Commit message <input name="message" value="' . e($msg) . '" placeholder="Apply patch"></label>'
+       . '<button class="btn" type="submit">Check patch</button></form>'
+       . '<p class="muted">Works with <code>diff -u</code>, <code>git diff</code> / <code>git format-patch</code> and most other unified diffs, '
+       . 'one or many files, new / deleted / renamed files. Lines that moved a little are found automatically. '
+       . 'You see the result before anything is saved; all files apply or none do.</p></div>';
+    page_foot();
+}
+
+function do_patch(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    $text = patch_text_from_post();
+    $msg = trim((string)($_POST['message'] ?? ''));
+    $folder = normalize_path($_POST['folder'] ?? '');
+    $plan = patch_plan($repo, $text, $folder);
+    if (($_POST['act'] ?? '') === 'apply' && $plan['ok']) {
+        try { $res = commit_changes($repo, current_user(), $msg ?: 'Apply patch', $plan['changes']); }
+        catch (ApiError $e) { flash($e->getMessage(), 'err'); redirect(url('patch', ['name' => repo_full($repo)])); }
+        after_commit($repo, $res, 'Nothing changed: the patch makes no difference.');
+    }
+    view_patch($plan, $text, $msg, $folder);
+}
+
+function view_edit(): void {
+    $repo = owner_repo($_GET['name'] ?? '');
+    $full = repo_full($repo);
+    $path = normalize_path($_GET['path'] ?? '');
+    $isNew = !empty($_GET['new']);
+    $content = '';
+    if (!$isNew) {
+        $f = one('SELECT * FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
+        if (!$f) not_found();
+        $content = (string)file_content_at((int)$f['version_id']);
+        if (is_binary($content) || strlen($content) > 1048576) { flash('That file can\'t be edited in the browser (binary or over 1 MB). Upload a new version instead.', 'err'); redirect(url('repo', ['name' => $full, 'path' => $path])); }
+    }
+    page_head(($isNew ? 'New file' : 'Edit ' . $path) . ' · ' . $full);
+    breadcrumbs($repo['owner'], $repo['name'], $isNew ? $path : $path);
+    echo '<form method="post" action="?r=edit">' . csrf_field()
+       . '<input type="hidden" name="name" value="' . e($full) . '">'
+       . ($isNew ? '<label>File name <input name="path" required value="' . e($path === '' ? '' : $path . '/') . '" placeholder="folder/file.txt"></label><input type="hidden" name="new" value="1">'
+                 : '<input type="hidden" name="path" value="' . e($path) . '"><input type="hidden" name="sha" value="' . e(hash('sha256', $content)) . '">')
+       . '<textarea name="content" rows="28" class="codearea" spellcheck="false">' . "\n" . e($content) . '</textarea>'
+       . '<label>Commit message <input name="message" placeholder="' . ($isNew ? 'Create file' : 'Edit ' . e($path)) . '"></label>'
+       . '<button class="btn" type="submit">Save</button> <a class="btn secondary" href="' . e(url('repo', ['name' => $full, 'path' => $isNew ? $path : $path])) . '">Cancel</a></form>';
+    page_foot();
+}
+
+function do_edit(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    $full = repo_full($repo);
+    $path = normalize_path($_POST['path'] ?? '');
+    $isNew = !empty($_POST['new']);
+    if ($path === '' || substr((string)($_POST['path'] ?? ''), -1) === '/') { flash('Enter a file name.', 'err'); redirect(url('edit', ['name' => $full, 'new' => 1])); }
+    $content = (string)($_POST['content'] ?? '');
+    $f = one('SELECT * FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
+    $old = $f ? (string)file_content_at((int)$f['version_id']) : '';
+    if ($isNew && $f) { flash("$path already exists. Open it and use Edit.", 'err'); redirect(url('repo', ['name' => $full, 'path' => $path])); }
+    if (!$isNew && !$f) not_found();
+    if (!$isNew && ($_POST['sha'] ?? '') !== $f['sha']) {
+        flash('Someone changed this file while you were editing. Your text is below; copy it, reload and edit again.', 'err');
+    }
+    // browsers send textarea text with CRLF: keep the file's own line endings
+    if (strpos($old, "\r\n") === false) $content = str_replace("\r\n", "\n", $content);
+    if (!$isNew && ($_POST['sha'] ?? '') !== $f['sha']) {
+        page_head('Edit conflict · ' . $full);
+        echo '<div class="panel"><textarea rows="28" class="codearea" readonly>' . "\n" . e($content) . '</textarea></div>';
+        page_foot(); exit;
+    }
+    try { $res = commit_changes($repo, current_user(), trim((string)($_POST['message'] ?? '')) ?: (($isNew ? 'Create ' : 'Edit ') . $path), [$path => $content]); }
+    catch (ApiError $e) { flash($e->getMessage(), 'err'); redirect(url('repo', ['name' => $full])); }
+    if ($res['commit'] === null) { flash('No changes to save.'); redirect(url('repo', ['name' => $full, 'path' => $path])); }
+    after_commit($repo, $res, '');
+}
+
+function do_file_delete(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    $path = normalize_path($_POST['path'] ?? '');
+    $prefix = $path . '/';
+    $changes = [];
+    foreach (current_tree((int)$repo['id']) as $p => $row) if ($p === $path || strpos($p, $prefix) === 0) $changes[$p] = null;
+    if (!$changes) not_found();
+    $res = commit_changes($repo, current_user(), 'Delete ' . $path, $changes);
+    after_commit($repo, $res, 'Nothing to delete.');
+}
+
+function do_revert(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    $full = repo_full($repo);
+    try {
+        $plan = revert_plan($repo, (string)($_POST['hash'] ?? ''));
+        if ($plan['conflicts']) {
+            flash('Can\'t revert automatically: ' . implode(', ', $plan['conflicts']) . ' changed again after that commit in the same lines. '
+                . 'Use "Restore this version" in the file history, or "Roll back to here" in History.', 'err');
+            redirect(url('commit', ['name' => $full, 'hash' => $_POST['hash'] ?? '']));
+        }
+        $res = commit_changes($repo, current_user(), revert_message($plan['commit']), $plan['changes']);
+    } catch (ApiError $e) { flash($e->getMessage(), 'err'); redirect(url('history', ['name' => $full])); }
+    after_commit($repo, $res, 'Nothing to revert: that commit is already undone.');
+}
+
+function do_rollback(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    try {
+        $plan = rollback_plan($repo, (string)($_POST['hash'] ?? ''));
+        $res = commit_changes($repo, current_user(), 'Roll back to ' . substr($plan['commit']['hash'], 0, 8), $plan['changes']);
+    } catch (ApiError $e) { flash($e->getMessage(), 'err'); redirect(url('history', ['name' => repo_full($repo)])); }
+    after_commit($repo, $res, 'Already at that state, nothing to roll back.');
+}
+
+function do_restore(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    try {
+        $v = version_row($repo, (int)($_POST['vid'] ?? 0));
+        if ($v['action'] === 'delete') throw new ApiError(400, 'that entry is a deletion');
+        $res = commit_changes($repo, current_user(), 'Restore ' . $v['path'] . ' from ' . substr($v['commit_hash'], 0, 8), [$v['path'] => (string)file_content_at((int)$v['id'])]);
+    } catch (ApiError $e) { flash($e->getMessage(), 'err'); redirect(url('history', ['name' => repo_full($repo)])); }
+    after_commit($repo, $res, 'The file is already exactly that version.');
+}
+
+function serve_zip(): void {
+    $repo = resolve_repo($_GET['name'] ?? '');
+    if (!$repo || !can_view($repo, current_user())) not_found();
+    if (!class_exists('ZipArchive')) { http_response_code(501); exit('ZIP download needs the PHP zip extension.'); }
+    $at = null;
+    if (($_GET['at'] ?? '') !== '') {
+        $at = one('SELECT * FROM commits WHERE repo_id = ? AND hash = ?', [$repo['id'], (string)$_GET['at']]);
+        if (!$at) not_found();
+    }
+    send_zip(build_zip($repo, $at), $repo['name'] . ($at ? '-' . substr($at['hash'], 0, 8) : ''));
+}
+
+function post_button(string $route, array $fields, string $label, string $cls = 'btn small', string $confirm = ''): string {
+    $h = '<form method="post" action="?r=' . e($route) . '" class="inline"' . ($confirm !== '' ? ' onsubmit="return confirm(\'' . e(addslashes($confirm)) . '\')"' : '') . '>' . csrf_field();
+    foreach ($fields as $k => $v) $h .= '<input type="hidden" name="' . e($k) . '" value="' . e((string)$v) . '">';
+    return $h . '<button class="' . e($cls) . '" type="submit">' . e($label) . '</button></form>';
+}
+
+/* ---- duplicates & export with history ---- */
+
+function dup_groups(int $repoId): array {          // sha => [paths] for identical non-empty files
+    $g = [];
+    foreach (all('SELECT path, sha FROM files WHERE repo_id = ? AND size > 0 AND sha IN
+                  (SELECT sha FROM files WHERE repo_id = ? AND size > 0 GROUP BY sha HAVING COUNT(*) > 1) ORDER BY path', [$repoId, $repoId]) as $r)
+        $g[$r['sha']][] = $r['path'];
+    return $g;
+}
+
+function view_dups(): void {
+    $repo = resolve_repo($_GET['name'] ?? '');
+    if (!$repo || !can_view($repo, current_user())) not_found();
+    $full = repo_full($repo);
+    $owner = can_push($repo, current_user());
+    page_head('Duplicates · ' . $full);
+    breadcrumbs($repo['owner'], $repo['name'], '');
+    $groups = dup_groups((int)$repo['id']);
+    echo '<h1>Duplicate files</h1><p class="muted">Files with exactly the same content (same sha256). '
+       . ($owner ? 'Delete the copies you don\'t need; it\'s a normal commit, so it can be reverted.' : '') . '</p>';
+    if (!$groups) echo '<div class="panel muted">No duplicates in this repository.</div>';
+    foreach ($groups as $sha => $paths) {
+        $size = (int)val('SELECT size FROM files WHERE repo_id = ? AND sha = ? LIMIT 1', [$repo['id'], $sha]);
+        echo '<div class="panel pad0"><div class="filehead">' . count($paths) . ' identical files &middot; ' . fmt_bytes($size)
+           . ' &middot; sha256 <code>' . e(substr($sha, 0, 12)) . '&hellip;</code></div><table class="list"><tbody>';
+        foreach ($paths as $p) {
+            echo '<tr><td><a href="' . e(url('repo', ['name' => $full, 'path' => $p])) . '">' . e($p) . '</a></td><td class="acts">'
+               . ($owner ? post_button('file_delete', ['name' => $full, 'path' => $p], 'Delete this copy', 'btn small danger', 'Delete ' . $p . '?') : '')
+               . '</td></tr>';
+        }
+        echo '</tbody></table></div>';
+    }
+    page_foot();
+}
+
+/* One repository with its whole history as a single SQLite file (contents decrypted,
+   readable with any SQLite tool). */
+function serve_export(): void {
+    ensure_memory();
+    $repo = resolve_repo($_GET['name'] ?? '');
+    if (!$repo || !can_view($repo, current_user())) not_found();
+    $tmp = tempnam(sys_get_temp_dir(), 'cvx');
+    @unlink($tmp);
+    $x = new PDO('sqlite:' . $tmp);
+    $x->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $x->exec("
+      CREATE TABLE repo (name TEXT, owner TEXT, description TEXT, head_commit TEXT, exported_at INTEGER, format TEXT);
+      CREATE TABLE commits (seq INTEGER PRIMARY KEY, hash TEXT UNIQUE, parent TEXT, author TEXT, message TEXT, created_at INTEGER);
+      CREATE TABLE file_versions (id INTEGER PRIMARY KEY, commit_hash TEXT, path TEXT, action TEXT, content BLOB, diff TEXT, sha TEXT, size INTEGER, created_at INTEGER);
+      CREATE TABLE files (path TEXT PRIMARY KEY, sha TEXT, size INTEGER, version_id INTEGER);
+      CREATE INDEX fv_path ON file_versions(path, id);
+      CREATE VIEW history AS SELECT c.seq, c.hash, c.author, datetime(c.created_at, 'unixepoch') AS time, c.message,
+                                    v.path, v.action, v.size FROM commits c JOIN file_versions v ON v.commit_hash = c.hash ORDER BY c.seq, v.path;
+    ");
+    $x->beginTransaction();
+    $x->prepare('INSERT INTO repo VALUES (?,?,?,?,?,?)')->execute([$repo['name'], $repo['owner'], $repo['description'], $repo['head_commit'], time(), 'codevault-export-1']);
+    $ic = $x->prepare('INSERT INTO commits VALUES (?,?,?,?,?,?)');
+    foreach (all('SELECT c.*, u.username FROM commits c LEFT JOIN users u ON u.id = c.user_id WHERE c.repo_id = ? ORDER BY c.id', [$repo['id']]) as $c)
+        $ic->execute([$c['id'], $c['hash'], $c['parent'], $c['username'], $c['message'], $c['created_at']]);
+    $iv = $x->prepare('INSERT INTO file_versions VALUES (?,?,?,?,?,?,?,?,?)');
+    $st = q('SELECT * FROM file_versions WHERE repo_id = ? ORDER BY id', [$repo['id']]);
+    while ($v = $st->fetch(PDO::FETCH_ASSOC)) {
+        $iv->bindValue(1, (int)$v['id'], PDO::PARAM_INT);
+        $iv->bindValue(2, $v['commit_hash']); $iv->bindValue(3, $v['path']); $iv->bindValue(4, $v['action']);
+        $full = $v['action'] === 'delete' ? null : file_content_at((int)$v['id']);   // diffs are rebuilt: the export has every version in full
+        $iv->bindValue(5, $full, $full === null ? PDO::PARAM_NULL : PDO::PARAM_LOB);
+        $iv->bindValue(6, $v['diff'] === null ? null : dec_data($v['diff']));
+        $iv->bindValue(7, $v['sha']); $iv->bindValue(8, $v['size']); $iv->bindValue(9, (int)$v['created_at'], PDO::PARAM_INT);
+        $iv->execute();
+    }
+    $if = $x->prepare('INSERT INTO files VALUES (?,?,?,?)');
+    foreach (all('SELECT path, sha, size, version_id FROM files WHERE repo_id = ? ORDER BY path', [$repo['id']]) as $f)
+        $if->execute([$f['path'], $f['sha'], $f['size'], $f['version_id']]);
+    $x->commit();
+    $x = null;
+    header('Content-Type: application/vnd.sqlite3');
+    header('Content-Disposition: attachment; filename="' . preg_replace('/[^A-Za-z0-9._-]/', '_', $repo['owner'] . '-' . $repo['name']) . '-history.sqlite"');
+    header('Content-Length: ' . filesize($tmp));
+    readfile($tmp);
+    @unlink($tmp);
+    exit;
+}
+
 /* ---- admin ---- */
 
 function admin_tabs(string $cur): void {
@@ -1381,6 +2456,8 @@ function view_admin(): void {
        . '<div class="stat"><div class="n">' . val('SELECT COUNT(*) FROM files') . '</div><div>files</div></div>'
        . '<div class="stat"><div class="n">' . fmt_bytes((int)val('SELECT COALESCE(SUM(size),0) FROM files')) . '</div><div>stored</div></div>'
        . '<div class="stat"><div class="n">' . (is_file($dbFile) ? fmt_bytes(filesize($dbFile)) : '0') . '</div><div>db size</div></div>'
+       . '<div class="stat"><div class="n">' . (int)val('SELECT COUNT(*) FROM file_versions WHERE base_id IS NOT NULL') . ' / ' . (int)val('SELECT COUNT(*) FROM file_versions WHERE action != \'delete\'')
+       . '</div><div>versions stored as diffs</div></div>'
        . '</div>';
     echo '<div class="panel"><h2 class="sub">Site settings</h2><form method="post" action="?r=admin_save">' . csrf_field()
        . '<input type="hidden" name="act" value="settings"><input type="hidden" name="back" value="admin">'
@@ -1447,6 +2524,7 @@ function view_admin_repos(): void {
 
 /* ============================ DISPATCH ==================================== */
 
+ensure_memory();
 if (isset($_GET['a'])) {          // API mode: vault.php?a=push / manifest / pull / ...
     run_api();
     exit;
@@ -1460,6 +2538,10 @@ if ((int)val('SELECT COUNT(*) FROM users') === 0) {   // first run
 }
 
 $r = $_GET['r'] ?? 'home';
+if (is_post() && !$_POST && !$_FILES && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {   // over php.ini post_max_size
+    flash('That upload is bigger than the server allows (post_max_size ' . ini_get('post_max_size') . '). Upload fewer files at a time, or raise post_max_size and upload_max_filesize in php.ini.', 'err');
+    redirect(url('home'));
+}
 if (is_post()) csrf_check();
 
 switch ($r) {
@@ -1475,6 +2557,16 @@ switch ($r) {
     case 'commit':      view_commit(); break;
     case 'search':      view_search(); break;
     case 'raw':         serve_raw(); break;
+    case 'zip':         serve_zip(); break;
+    case 'export':      serve_export(); break;
+    case 'dups':        view_dups(); break;
+    case 'upload':      require_login(); post_or_view('do_upload', 'view_upload'); break;
+    case 'patch':       require_login(); if (is_post()) do_patch(); else view_patch(); break;
+    case 'edit':        require_login(); post_or_view('do_edit', 'view_edit'); break;
+    case 'file_delete': require_login(); if (is_post()) do_file_delete(); else redirect(url('home')); break;
+    case 'revert':      require_login(); if (is_post()) do_revert(); else redirect(url('home')); break;
+    case 'rollback':    require_login(); if (is_post()) do_rollback(); else redirect(url('home')); break;
+    case 'restore':     require_login(); if (is_post()) do_restore(); else redirect(url('home')); break;
     case 'settings':    require_login(); post_or_view('do_settings', 'view_settings'); break;
     case 'admin':       require_admin(); view_admin(); break;
     case 'admin_users': require_admin(); view_admin_users(); break;
