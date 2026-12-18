@@ -10,7 +10,8 @@
               browse files at any commit, download with history (.sqlite), duplicate detection,
               files up to 50 MB (big files travel outside the JSON),
               small changes stored as diffs (full copy every 20th version),
-              shared access (collaborators with read or read + write)
+              shared access (collaborators with read or read + write),
+              Compact: old history stored as diffs too (admin, or php index.php compact)
    Requires : PHP 7.4+, ext pdo_sqlite, ext openssl
    Quickstart:
        php -S 0.0.0.0:8080 vault.php
@@ -294,9 +295,13 @@ function diff_ops(string $old, string $new): array {
     for ($i = 0; $i < $pre; $i++) $ops[] = [' ', $a[$i]];
     $am = array_slice($a, $pre, $na - $pre - $suf); $bm = array_slice($b, $pre, $nb - $pre - $suf);
     $n = count($am); $m = count($bm);
-    if ($n * $m > 4000000) { // too big for LCS: naive replace
-        foreach ($am as $l) $ops[] = ['-', $l];
-        foreach ($bm as $l) $ops[] = ['+', $l];
+    if ($n * $m > 4000000) { // too big for the LCS table: Myers (fast when the changes are few), else replace all
+        $my = ($n + $m) <= 400000 ? diff_myers($am, $bm, 1000) : null;
+        if ($my !== null) foreach ($my as $o) $ops[] = $o;
+        else {
+            foreach ($am as $l) $ops[] = ['-', $l];
+            foreach ($bm as $l) $ops[] = ['+', $l];
+        }
     } else {
         $dp = [];
         for ($i = 0; $i <= $n; $i++) $dp[$i] = array_fill(0, $m + 1, 0);
@@ -316,6 +321,35 @@ function diff_ops(string $old, string $new): array {
     }
     for ($i = $na - $suf; $i < $na; $i++) $ops[] = [' ', $a[$i]];
     return $ops;
+}
+
+// Myers' O(ND) diff: lines of $a vs $b -> ops [' '|'-'|'+', line]; null when more than $maxD lines differ
+function diff_myers(array $a, array $b, int $maxD): ?array {
+    $n = count($a); $m = count($b);
+    $v = [1 => 0]; $trace = [];
+    for ($d = 0; $d <= min($n + $m, $maxD); $d++) {
+        $trace[] = $v;
+        for ($k = -$d; $k <= $d; $k += 2) {
+            if ($k === -$d || ($k !== $d && ($v[$k - 1] ?? -1) < ($v[$k + 1] ?? -1))) $x = $v[$k + 1] ?? 0;
+            else $x = ($v[$k - 1] ?? 0) + 1;
+            $y = $x - $k;
+            while ($x < $n && $y < $m && $a[$x] === $b[$y]) { $x++; $y++; }
+            $v[$k] = $x;
+            if ($x >= $n && $y >= $m) {                       // reached the end: walk the trace back
+                $ops = []; $x = $n; $y = $m;
+                for ($dd = $d; $dd >= 0; $dd--) {
+                    $tv = $trace[$dd]; $kk = $x - $y;
+                    $pk = ($kk === -$dd || ($kk !== $dd && ($tv[$kk - 1] ?? -1) < ($tv[$kk + 1] ?? -1))) ? $kk + 1 : $kk - 1;
+                    $px = $tv[$pk] ?? 0; $py = $px - $pk;
+                    while ($x > $px && $y > $py) { $ops[] = [' ', $a[$x - 1]]; $x--; $y--; }
+                    if ($dd > 0) { if ($x === $px) $ops[] = ['+', $b[$y - 1]]; else $ops[] = ['-', $a[$x - 1]]; }
+                    $x = $px; $y = $py;
+                }
+                return array_reverse($ops);
+            }
+        }
+    }
+    return null;
 }
 
 function diff_hunks(array $ops, int $context = 3): array {
@@ -1446,6 +1480,194 @@ function revert_message(array $c): string {
     return 'Revert "' . str_cut($m, 80) . '" (' . substr($c['hash'], 0, 8) . ')';
 }
 
+/* ========================= COMPACT OLD HISTORY ==============================
+   Versions saved before diff storage existed are full copies. Compact goes
+   through every file's history and stores each version the way a new push
+   would: a small text change as a diff against the version before it, with a
+   full copy at least every KEYFRAME_EVERY versions. One file at a time, in a
+   transaction; every changed version is rebuilt from the database and checked
+   against its sha256 before the transaction is committed, otherwise that
+   file is left exactly as it was. File contents never change - only how they
+   are stored (an old whole-file "diff" of a big file is replaced by the real,
+   shorter one). Admin -> Compact, or on the command line:
+       php index.php compact [--vacuum]
+=========================================================================== */
+
+function set_setting(string $k, string $v): void { q('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [$k, $v]); }
+
+// rebuild a version straight from the database (no cache): its full copy + the diffs after it
+function version_text_uncached(int $vid): ?string {
+    $diffs = []; $cur = $vid;
+    for ($i = 0; $i <= KEYFRAME_EVERY + 1; $i++) {
+        $v = one('SELECT action, content, diff, base_id FROM file_versions WHERE id = ?', [$cur]);
+        if (!$v || $v['action'] === 'delete') return null;
+        if ($v['base_id'] === null) {
+            if ($v['content'] === null) return null;
+            $text = dec_data($v['content']);
+            foreach (array_reverse($diffs) as $d) {
+                $r = apply_unified_diff($text, parse_unified_diff($d));
+                if (!$r['ok']) return null;
+                $text = $r['text'];
+            }
+            return $text;
+        }
+        if ($v['diff'] === null) return null;
+        $diffs[] = dec_data($v['diff']);
+        $cur = (int)$v['base_id'];
+    }
+    return null;                                              // chain longer than allowed
+}
+
+// one file's whole history -> ['diffs' => full copies now stored as diffs, 'full' => turned (back) into full copies, 'error' => '']
+function compact_path(int $repoId, string $path): array {
+    $res = ['diffs' => 0, 'full' => 0, 'error' => ''];
+    $pdo = db();
+    $pdo->exec('BEGIN IMMEDIATE');
+    try {
+        $rows = all('SELECT id, action, base_id, chain, sha, size, (content IS NULL) AS nocontent FROM file_versions
+                     WHERE repo_id = ? AND path = ? ORDER BY id', [$repoId, $path]);
+        $prevId = null; $prevText = null; $prevChain = 0;
+        foreach ($rows as $v) {
+            $vid = (int)$v['id'];
+            if ($v['action'] === 'delete') { $prevId = null; $prevText = null; $prevChain = 0; continue; }
+            $text = version_text_uncached($vid);
+            if ($text === null || ($v['sha'] !== null && $v['sha'] !== '' && hash('sha256', $text) !== $v['sha']))
+                throw new RuntimeException("version $vid can't be rebuilt exactly");
+            // store it as a diff? same rules as store_version() for a new push
+            $useDiff = null; $diffChanged = false;
+            if ($v['action'] === 'modify' && $prevText !== null && $prevChain + 1 < KEYFRAME_EVERY
+                && strlen($text) <= DIFF_MAX_BYTES && strlen($prevText) <= DIFF_MAX_BYTES && !is_binary($text) && !is_binary($prevText)) {
+                $stored = val('SELECT diff FROM file_versions WHERE id = ?', [$vid]);
+                $cands = [];
+                if ($stored !== null) $cands[] = [dec_data($stored), false];
+                $cands[] = null;                                      // = make a fresh diff if the stored one doesn't fit
+                foreach ($cands as $c) {
+                    if ($c === null) $c = [make_unified_diff($prevText, $text, $path), true];
+                    [$d, $fresh] = $c;
+                    if ($d === '' || strlen($d) > DELTA_MAX_BYTES || strlen($d) >= strlen($text)) continue;
+                    $r = apply_unified_diff($prevText, parse_unified_diff($d));
+                    if ($r['ok'] && $r['text'] === $text) { $useDiff = $d; $diffChanged = $fresh; break; }
+                }
+            }
+            $changed = false;
+            if ($useDiff !== null) {
+                $chain = $prevChain + 1;
+                if ($v['base_id'] === null || (int)$v['base_id'] !== $prevId || (int)$v['chain'] !== $chain || $diffChanged) {
+                    if ($diffChanged) q('UPDATE file_versions SET content = NULL, diff = ?, base_id = ?, chain = ? WHERE id = ?', [enc_data($useDiff), $prevId, $chain, $vid]);
+                    else              q('UPDATE file_versions SET content = NULL, base_id = ?, chain = ? WHERE id = ?', [$prevId, $chain, $vid]);
+                    if ($v['base_id'] === null) $res['diffs']++;
+                    $changed = true;
+                }
+                $prevChain = $chain;
+            } else {
+                if ($v['base_id'] !== null || (int)$v['nocontent'] === 1) {     // a diff that has to become a full copy (keyframe)
+                    q('UPDATE file_versions SET content = ?, base_id = NULL, chain = 0 WHERE id = ?', [enc_data($text), $vid]);
+                    $res['full']++; $changed = true;
+                }
+                $prevChain = 0;
+            }
+            if ($changed && version_text_uncached($vid) !== $text) throw new RuntimeException("version $vid didn't rebuild after the change");
+            $prevId = $vid; $prevText = $text;
+        }
+        $pdo->exec('COMMIT');
+    } catch (Throwable $ex) {
+        $pdo->exec('ROLLBACK');
+        $res = ['diffs' => 0, 'full' => 0, 'error' => $ex->getMessage()];
+    }
+    return $res;
+}
+
+function compact_storage_bytes(): int {          // what the stored file data takes (encrypted), before VACUUM gives space back
+    return (int)val('SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(diff AS BLOB))), 0) FROM file_versions');
+}
+function compact_state(): ?array { $s = json_decode(setting('compact_state', ''), true); return is_array($s) ? $s : null; }
+function compact_start(): array {
+    $st = ['repo' => 0, 'path' => '', 'paths' => 0, 'diffs' => 0, 'full' => 0, 'errors' => [], 'done' => false,
+           'started' => time(), 'finished' => 0, 'bytes_before' => compact_storage_bytes(), 'bytes_after' => 0,
+           'total_paths' => (int)val('SELECT COUNT(*) FROM (SELECT 1 FROM file_versions GROUP BY repo_id, path)')];
+    set_setting('compact_state', json_encode($st));
+    return $st;
+}
+// work for about $seconds, then save where it got to (the next call carries on from there)
+function compact_batch(float $seconds): array {
+    $st = compact_state() ?: compact_start();
+    if ($st['done']) return $st;
+    ensure_memory();
+    $t0 = microtime(true);
+    while (microtime(true) - $t0 < $seconds) {
+        $n = one('SELECT repo_id, path FROM file_versions WHERE (repo_id = ? AND path > ?) OR repo_id > ? ORDER BY repo_id, path LIMIT 1',
+                 [$st['repo'], $st['path'], $st['repo']]);
+        if (!$n) { $st['done'] = true; $st['finished'] = time(); $st['bytes_after'] = compact_storage_bytes(); break; }
+        $r = compact_path((int)$n['repo_id'], (string)$n['path']);
+        $st['repo'] = (int)$n['repo_id']; $st['path'] = (string)$n['path']; $st['paths']++;
+        $st['diffs'] += $r['diffs']; $st['full'] += $r['full'];
+        if ($r['error'] !== '' && count($st['errors']) < 50) {
+            $rn = val('SELECT u.username || \'/\' || r.name FROM repos r JOIN users u ON u.id = r.owner_id WHERE r.id = ?', [$st['repo']]);
+            $st['errors'][] = $rn . ': ' . $st['path'] . ' - ' . $r['error'] . ' (left as it was)';
+        }
+    }
+    set_setting('compact_state', json_encode($st));
+    return $st;
+}
+function compact_vacuum(): array {
+    $f = DATA_DIR . '/vault.db';
+    clearstatcache(); $before = is_file($f) ? filesize($f) : 0;
+    db()->exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    db()->exec('VACUUM');
+    db()->exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    clearstatcache(); $after = is_file($f) ? filesize($f) : 0;
+    return [$before, $after];
+}
+
+function view_admin_compact(): void {
+    page_head('Compact');
+    admin_tabs('compact');
+    $st = compact_state();
+    $cand = (int)val("SELECT COUNT(*) FROM file_versions WHERE action = 'modify' AND base_id IS NULL AND size <= ?", [DIFF_MAX_BYTES]);
+    $f = DATA_DIR . '/vault.db'; clearstatcache();
+    echo '<div class="panel"><h2 class="sub">Compact old history</h2>'
+       . '<p>Versions saved before diff storage are full copies of the file. Compact stores each of them the way a new push would: '
+       . 'a small text change as just the diff to the version before it, with a full copy every ' . KEYFRAME_EVERY . 'th version. '
+       . 'File contents never change: every version, download and pull gives exactly the same files. One visible difference: '
+       . 'where an old diff of a big file showed the whole file as replaced, it now shows just the lines that changed. '
+       . 'Every file is checked (sha256) before its change is saved; anything that does not check out is left as it was.</p>'
+       . '<p>Changed versions stored as full copies: <b>' . $cand . '</b> <span class="muted">(after a Compact, what is left are the every-' . KEYFRAME_EVERY . 'th copies, '
+       . 'binary files and changes too small to gain from a diff)</span> &middot; versions stored as diffs: <b>'
+       . (int)val('SELECT COUNT(*) FROM file_versions WHERE base_id IS NOT NULL') . '</b> &middot; database file: <b>'
+       . (is_file($f) ? fmt_bytes(filesize($f)) : '0') . '</b></p>'
+       . '<p class="muted">Big databases: you can also run it on the server with <code>php index.php compact --vacuum</code>.</p>';
+    if ($st && !$st['done']) {
+        $pct = $st['total_paths'] ? min(100, (int)round(100 * $st['paths'] / $st['total_paths'])) : 0;
+        echo '<div class="flash ok">Working... ' . $st['paths'] . ' of ' . $st['total_paths'] . ' files (' . $pct . '%) &middot; '
+           . $st['diffs'] . ' versions now stored as diffs</div>'
+           . '<form method="post" action="?r=admin_compact" id="cont">' . csrf_field() . '<input type="hidden" name="act" value="continue">'
+           . '<button class="btn" type="submit">Continue</button> <span class="muted">(carries on by itself while this page is open)</span></form>'
+           . '<script>setTimeout(function(){document.getElementById("cont").submit();}, 300);</script>';
+    } else {
+        if ($st && $st['done']) {
+            echo '<div class="flash ok">Last run ' . timeago((int)$st['finished']) . ': ' . $st['paths'] . ' files checked, <b>' . $st['diffs']
+               . '</b> versions now stored as diffs' . ($st['full'] ? ', ' . $st['full'] . ' turned into full copies (every ' . KEYFRAME_EVERY . 'th)' : '')
+               . '. File data: ' . fmt_bytes((int)$st['bytes_before']) . ' &rarr; <b>' . fmt_bytes((int)$st['bytes_after']) . '</b>.</div>';
+            foreach ($st['errors'] as $er) echo '<div class="flash warn">' . e($er) . '</div>';
+        }
+        echo '<form method="post" action="?r=admin_compact" class="inline">' . csrf_field() . '<input type="hidden" name="act" value="start">'
+           . '<button class="btn" type="submit">' . ($st ? 'Run again' : 'Compact now') . '</button></form> ';
+        echo '<form method="post" action="?r=admin_compact" class="inline" onsubmit="return confirm(\'VACUUM rewrites the whole database file. It needs free disk space about the size of the database, and pushes wait while it runs. Go?\')">'
+           . csrf_field() . '<input type="hidden" name="act" value="vacuum"><button class="btn secondary" type="submit">Give the space back to the disk (VACUUM)</button></form>'
+           . '<p class="muted">The database file only shrinks after VACUUM; until then SQLite reuses the freed space for new data.</p>';
+    }
+    echo '</div>';
+    page_foot();
+}
+function do_admin_compact(): void {
+    @set_time_limit(120);
+    $act = (string)($_POST['act'] ?? '');
+    if ($act === 'start') { compact_start(); compact_batch(8); }
+    elseif ($act === 'continue') compact_batch(8);
+    elseif ($act === 'vacuum') { [$b, $a] = compact_vacuum(); flash('VACUUM done: database file ' . fmt_bytes($b) . ' -> ' . fmt_bytes($a) . '.'); }
+    redirect(url('admin_compact'));
+}
+
 /* ========================= FIRST-RUN INSTALLER ============================ */
 
 function run_installer(): void {
@@ -2569,7 +2791,8 @@ function admin_tabs(string $cur): void {
     echo '<div class="tabs">'
        . '<a class="tab' . ($cur === 'overview' ? ' active' : '') . '" href="?r=admin">Overview</a>'
        . '<a class="tab' . ($cur === 'users' ? ' active' : '') . '" href="?r=admin_users">Users</a>'
-       . '<a class="tab' . ($cur === 'repos' ? ' active' : '') . '" href="?r=admin_repos">Repositories</a></div>';
+       . '<a class="tab' . ($cur === 'repos' ? ' active' : '') . '" href="?r=admin_repos">Repositories</a>'
+       . '<a class="tab' . ($cur === 'compact' ? ' active' : '') . '" href="?r=admin_compact">Compact</a></div>';
 }
 
 function view_admin(): void {
@@ -2652,6 +2875,17 @@ function view_admin_repos(): void {
 /* ============================ DISPATCH ==================================== */
 
 ensure_memory();
+if (PHP_SAPI === 'cli' && ($argv[1] ?? '') === 'compact') {
+    @set_time_limit(0);
+    $st = compact_start();
+    echo "Compacting " . $st['total_paths'] . " files...\n";
+    do { $st = compact_batch(20); echo '  ' . $st['paths'] . ' / ' . $st['total_paths'] . ' files, ' . $st['diffs'] . " versions now stored as diffs\n"; } while (!$st['done']);
+    foreach ($st['errors'] as $er) echo "  ! $er\n";
+    echo 'File data: ' . fmt_bytes((int)$st['bytes_before']) . ' -> ' . fmt_bytes((int)$st['bytes_after']) . "\n";
+    if (in_array('--vacuum', $argv, true)) { [$b, $a] = compact_vacuum(); echo 'VACUUM: database file ' . fmt_bytes($b) . ' -> ' . fmt_bytes($a) . "\n"; }
+    else echo "Run with --vacuum to give the freed space back to the disk.\n";
+    exit(0);
+}
 if (isset($_GET['a'])) {          // API mode: vault.php?a=push / manifest / pull / ...
     run_api();
     exit;
@@ -2700,5 +2934,6 @@ switch ($r) {
     case 'admin_users': require_admin(); view_admin_users(); break;
     case 'admin_repos': require_admin(); view_admin_repos(); break;
     case 'admin_save':  require_admin(); if (is_post()) do_admin_save(); else redirect(url('admin')); break;
+    case 'admin_compact': require_admin(); post_or_view('do_admin_compact', 'view_admin_compact'); break;
     default:            view_home(); break;
 }
