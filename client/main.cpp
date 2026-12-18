@@ -28,6 +28,10 @@
      - duplicates     : a new file with the content of a deleted one shows
                         as "moved from ..."; identical new files are named.
      - settings       : server URL, username, API key, repo, local folder
+                        (each repository remembers its own local folder)
+     - shared repos   : the list shows yours, the ones shared with you and
+                        other people's public ones; read-only ones can be
+                        pulled, and Push / Revert / Roll back are disabled
                         (QSettings); sync state lives in <folder>/.vault/
                         (state.json + cache/ + conflicts/ + trash/)
 
@@ -595,7 +599,8 @@ public:
         g->addWidget(m_btnTest, 0, 6);
         g->addWidget(new QLabel(QLatin1String("Repository")), 1, 0);
         QHBoxLayout *rh = new QHBoxLayout();
-        rh->addWidget(m_repo, 1); rh->addWidget(m_btnRepos); rh->addWidget(m_btnNewRepo);
+        m_accessLabel = new QLabel();
+        rh->addWidget(m_repo, 1); rh->addWidget(m_accessLabel); rh->addWidget(m_btnRepos); rh->addWidget(m_btnNewRepo);
         g->addLayout(rh, 1, 1);
         g->addWidget(new QLabel(QLatin1String("Local folder")), 1, 2);
         QHBoxLayout *dh = new QHBoxLayout();
@@ -745,6 +750,15 @@ public:
         connect(m_tree, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint &pt) { treeMenu(pt); });
         connect(m_repo, &QComboBox::currentTextChanged, this, [this]() {
             m_hist->clear(); m_histDiff->clear(); m_histLoadedFor.clear();
+            applyAccess();
+            // each repository remembers its own local folder: switch to it
+            const QString d = QSettings(QLatin1String("CodeVault"), QLatin1String("VaultSync"))
+                                  .value(QLatin1String("repoDirs")).toMap().value(repo()).toString();
+            if (!d.isEmpty() && d != m_dir->text()) {
+                m_dir->setText(d);
+                log(QLatin1String("Local folder for ") + repo() + QLatin1String(": ") + d);
+                doScan(true);
+            }
         });
         connect(m_tabs, &QTabWidget::currentChanged, this, [this](int i) {
             if (i == 1 && m_histLoadedFor != histKey()) loadHistory();
@@ -765,6 +779,8 @@ public:
         m_user->setText(s.value(QLatin1String("user")).toString());
         m_key->setText(s.value(QLatin1String("key")).toString());
         const QStringList knownRepos = s.value(QLatin1String("repos")).toStringList();
+        const QVariantMap acc = s.value(QLatin1String("repoAccess")).toMap();
+        for (QVariantMap::const_iterator it = acc.begin(); it != acc.end(); ++it) m_repoAccess.insert(it.key(), it.value().toString());
         m_repo->addItems(knownRepos);
         m_repo->setEditText(s.value(QLatin1String("repo")).toString());
         m_dir->setText(s.value(QLatin1String("dir")).toString());
@@ -843,7 +859,7 @@ private:
     void setBusy(bool busy) {
         for (int i = 0; i < m_actionWidgets.size(); ++i) m_actionWidgets[i]->setEnabled(!busy);
         m_busyLabel->setText(busy ? QLatin1String("Working...") : QString());
-        if (!busy) updateHistButtons();
+        if (!busy) applyAccess();
         QApplication::restoreOverrideCursor();
         if (busy) QApplication::setOverrideCursor(Qt::BusyCursor);
     }
@@ -935,7 +951,17 @@ private:
         return c;
     }
 
+    // repository -> local folder, kept in the settings (one map, as repo names contain '/')
+    void rememberRepoDir() {
+        if (repo().isEmpty() || !repo().contains(QLatin1Char('/')) || m_dir->text().trimmed().isEmpty()) return;
+        QSettings s(QLatin1String("CodeVault"), QLatin1String("VaultSync"));
+        QVariantMap m = s.value(QLatin1String("repoDirs")).toMap();
+        m.insert(repo(), m_dir->text().trimmed());
+        s.setValue(QLatin1String("repoDirs"), m);
+    }
+
     void saveState(const QString &base, const QJsonObject &files, const QSet<QString> &conflicts) {
+        rememberRepoDir();                              // a pull / push links this folder to the repository
         QJsonObject o;
         o[QLatin1String("base")]  = base;
         o[QLatin1String("repo")]  = repo();
@@ -1035,9 +1061,13 @@ private:
         s.setValue(QLatin1String("key"),    m_key->text());
         s.setValue(QLatin1String("repo"),   repo());
         s.setValue(QLatin1String("dir"),    m_dir->text());
+        rememberRepoDir();
         QStringList items;
         for (int i = 0; i < m_repo->count(); ++i) items << m_repo->itemText(i);
         s.setValue(QLatin1String("repos"), items);
+        QVariantMap acc;
+        for (QMap<QString, QString>::const_iterator it = m_repoAccess.begin(); it != m_repoAccess.end(); ++it) acc.insert(it.key(), it.value());
+        s.setValue(QLatin1String("repoAccess"), acc);
         configureApi();
     }
 
@@ -1069,15 +1099,34 @@ private:
             const QJsonArray a = doc.object().value(QLatin1String("repos")).toArray();
             m_repo->blockSignals(true);
             m_repo->clear();
+            m_repoAccess.clear();
+            int nShared = 0, nPublic = 0;
             for (int i = 0; i < a.size(); ++i) {
                 const QJsonObject r = a[i].toObject();
-                m_repo->addItem(r.value(QLatin1String("repo")).toString());
-                m_repo->setItemData(i, r.value(QLatin1String("description")).toString()
-                                       + (r.value(QLatin1String("private")).toBool() ? QLatin1String("  (private)") : QString()), Qt::ToolTipRole);
+                const QString name = r.value(QLatin1String("repo")).toString();
+                const QString kind = r.value(QLatin1String("kind")).toString();
+                QString access = r.value(QLatin1String("access")).toString();
+                if (access.isEmpty()) access = QLatin1String("owner");          // older server: only your own repos
+                m_repoAccess.insert(name, access);
+                if (kind == QLatin1String("shared")) ++nShared;
+                if (kind == QLatin1String("public")) ++nPublic;
+                m_repo->addItem(name);
+                QString tip = r.value(QLatin1String("description")).toString();
+                if (r.value(QLatin1String("private")).toBool()) tip += QLatin1String("  (private)");
+                if (kind == QLatin1String("shared"))
+                    tip += QLatin1String("\nShared with you - ") + (access == QLatin1String("read") ? QLatin1String("read only") : QLatin1String("read + write"));
+                else if (kind == QLatin1String("public"))
+                    tip += QLatin1String("\nSomeone else's public repository - read only");
+                m_repo->setItemData(i, tip.trimmed(), Qt::ToolTipRole);
+                if (access == QLatin1String("read")) m_repo->setItemData(i, QColor(150, 110, 20), Qt::ForegroundRole);
             }
             m_repo->setEditText(cur.isEmpty() && a.size() ? a[0].toObject().value(QLatin1String("repo")).toString() : cur);
             m_repo->blockSignals(false);
+            applyAccess();
             saveSettings();
+            if (nShared || nPublic)
+                log(QString(QLatin1String("%1 shared with you, %2 public from other people (read-only ones are shown in brown)."))
+                    .arg(nShared).arg(nPublic));
             if (verbose || a.isEmpty())
                 log(QString(QLatin1String("%1 repositor%2 on the server%3."))
                     .arg(a.size()).arg(a.size() == 1 ? QLatin1String("y") : QLatin1String("ies"))
@@ -1541,6 +1590,7 @@ private:
 
     void doPush() {
         if (!ready()) return;
+        if (readOnly()) { log(QLatin1String("You have read-only access to ") + repo() + QLatin1String(" - you can pull it, but not push. Ask its owner for write access.")); return; }
         doScan(true);
         QStringList chosen, conflicted;
         for (QHash<QString, QString>::const_iterator it = m_states.begin(); it != m_states.end(); ++it) {
@@ -1883,17 +1933,34 @@ private:
 
     QTreeWidgetItem *histItem() const { const QList<QTreeWidgetItem *> s = m_hist->selectedItems(); return s.isEmpty() ? 0 : s.first(); }
 
+    bool readOnly() const { return m_repoAccess.value(repo()) == QLatin1String("read"); }
+
+    // read-only repositories: no Push / Revert / Roll back / Restore (the server refuses them anyway)
+    void applyAccess() {
+        const QString a = m_repoAccess.value(repo());
+        const bool ro = a == QLatin1String("read");
+        if (ro) { m_accessLabel->setText(QLatin1String("read only")); m_accessLabel->setStyleSheet(QLatin1String("color:#966e14;font-weight:bold")); }
+        else if (a == QLatin1String("write")) { m_accessLabel->setText(QLatin1String("shared: read + write")); m_accessLabel->setStyleSheet(QLatin1String("color:#2e7d32")); }
+        else { m_accessLabel->clear(); m_accessLabel->setStyleSheet(QString()); }
+        m_accessLabel->setVisible(!m_accessLabel->text().isEmpty());
+        m_btnPush->setEnabled(!ro && m_btnTest->isEnabled());
+        m_btnPush->setToolTip(ro ? QLatin1String("Read-only access: you can pull this repository but not push to it")
+                                 : QLatin1String("Send the ticked files to the server as one commit (Ctrl+Enter in the message box)"));
+        updateHistButtons();
+    }
+
     void updateHistButtons() {
         const QTreeWidgetItem *it = histItem();
         const bool idle = m_api->pending() == 0;
+        const bool canChange = idle && !readOnly();      // read-only repos: no revert / roll back / restore
         const bool fileMode = !m_histPath.isEmpty();
-        m_btnHistRevert->setEnabled(idle && it);
+        m_btnHistRevert->setEnabled(canChange && it);
         m_btnHistWeb->setEnabled(idle && it);
         m_btnHistZip->setEnabled(idle && it);
-        m_btnRollback->setEnabled(idle && it && !fileMode && !it->data(0, Qt::UserRole + 2).toBool());
+        m_btnRollback->setEnabled(canChange && it && !fileMode && !it->data(0, Qt::UserRole + 2).toBool());
         m_btnRollback->setVisible(!fileMode);
         m_btnRestore->setVisible(fileMode);
-        m_btnRestore->setEnabled(idle && it && fileMode && !it->data(0, Qt::UserRole + 2).toBool()
+        m_btnRestore->setEnabled(canChange && it && fileMode && !it->data(0, Qt::UserRole + 2).toBool()
                                  && it->data(0, Qt::UserRole + 3).toString() != QLatin1String("delete"));
     }
 
@@ -2020,6 +2087,8 @@ private:
     Api *m_api;
     QLineEdit *m_server, *m_user, *m_key, *m_dir, *m_msg;
     QComboBox *m_repo;
+    QLabel *m_accessLabel;
+    QMap<QString, QString> m_repoAccess;      // repo -> owner / admin / write / read (from the server list)
     QPushButton *m_btnTest, *m_btnRepos, *m_btnNewRepo, *m_btnScan, *m_btnPull, *m_btnPush, *m_btnRevert, *m_btnPatch;
     QPushButton *m_btnHistAll, *m_btnHistRefresh, *m_btnHistRevert, *m_btnRollback, *m_btnRestore, *m_btnHistWeb, *m_btnHistZip;
     QCheckBox *m_hideSynced;

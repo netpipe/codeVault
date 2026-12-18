@@ -9,7 +9,8 @@
               roll the repo back to any commit, ZIP download (also of any commit),
               browse files at any commit, download with history (.sqlite), duplicate detection,
               files up to 50 MB (big files travel outside the JSON),
-              small changes stored as diffs (full copy every 20th version)
+              small changes stored as diffs (full copy every 20th version),
+              shared access (collaborators with read or read + write)
    Requires : PHP 7.4+, ext pdo_sqlite, ext openssl
    Quickstart:
        php -S 0.0.0.0:8080 vault.php
@@ -254,6 +255,14 @@ function db(): PDO {
             $pdo->exec('ALTER TABLE file_versions ADD COLUMN base_id INTEGER');          // NULL = full copy
             $pdo->exec('ALTER TABLE file_versions ADD COLUMN chain INTEGER NOT NULL DEFAULT 0'); // diffs since the last full copy
         }
+        // collaborators: other users who may read (or also write to) a repository, private ones included
+        $pdo->exec("CREATE TABLE IF NOT EXISTS repo_members (
+          repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          access TEXT NOT NULL DEFAULT 'read',
+          added_at INTEGER NOT NULL,
+          PRIMARY KEY (repo_id, user_id))");
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_members_user ON repo_members(user_id)');
     }
     return $pdo;
 }
@@ -559,13 +568,28 @@ function resolve_repo(?string $full): ?array {
                 WHERE u.username = ? AND r.name = ?', [$owner, $name]);
 }
 
-function can_view(array $repo, ?array $u): bool {
-    if (!$repo['is_private']) return true;
-    return $u !== null && ($u['role'] === 'admin' || (int)$u['id'] === (int)$repo['owner_id']);
+// what $u may do with $repo: 'admin', 'owner', 'write' / 'read' (collaborator), or null (nothing special)
+function repo_access(array $repo, ?array $u): ?string {
+    if ($u === null) return null;
+    if ($u['role'] === 'admin') return 'admin';
+    if ((int)$u['id'] === (int)$repo['owner_id']) return 'owner';
+    $a = val('SELECT access FROM repo_members WHERE repo_id = ? AND user_id = ?', [$repo['id'], $u['id']]);
+    return $a === null ? null : ($a === 'write' ? 'write' : 'read');
 }
 
+// browse, download, clone / pull: public repos, or anyone with access
+function can_view(array $repo, ?array $u): bool {
+    return !$repo['is_private'] || repo_access($repo, $u) !== null;
+}
+
+// push, upload, edit, apply patches, revert, roll back, restore: owner, admin, write collaborators
 function can_push(array $repo, ?array $u): bool {
-    return $u !== null && ($u['role'] === 'admin' || (int)$u['id'] === (int)$repo['owner_id']);
+    return in_array(repo_access($repo, $u), ['admin', 'owner', 'write'], true);
+}
+
+// public/private, collaborators, delete: the owner (or an admin) only
+function can_manage(array $repo, ?array $u): bool {
+    return in_array(repo_access($repo, $u), ['admin', 'owner'], true);
 }
 
 function repo_stats(int $repoId): array {
@@ -631,7 +655,7 @@ function require_repo(string $full, ?array $u, string $mode): array {
     $repo = resolve_repo($full);
     if (!$repo) throw new ApiError(404, 'repository not found');
     if ($mode === 'view' && !can_view($repo, $u)) throw new ApiError(403, 'access denied');
-    if ($mode === 'push' && !can_push($repo, $u)) throw new ApiError(403, 'push requires owner or admin');
+    if ($mode === 'push' && !can_push($repo, $u)) throw new ApiError(403, 'read-only access: changing this repository needs write access (owner, admin or a write collaborator)');
     return $repo;
 }
 
@@ -891,13 +915,26 @@ function api_create_repo(?array $u): void {
 
 function api_list_repos(?array $u): void {
     if (!$u) api_err(401, 'auth required');
-    $rows = $u['role'] === 'admin'
-        ? all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id ORDER BY r.updated_at DESC')
-        : all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id WHERE r.owner_id=? ORDER BY r.updated_at DESC', [$u['id']]);
-    api_out(['ok' => true, 'repos' => array_map(function ($r) {
-        return ['repo' => $r['owner'] . '/' . $r['name'], 'head' => $r['head_commit'],
-                'private' => (bool)$r['is_private'], 'description' => $r['description'], 'updated_at' => (int)$r['updated_at']];
-    }, $rows)]);
+    $out = []; $seen = [];
+    $add = function (array $r, string $access, string $kind) use (&$out, &$seen) {
+        if (isset($seen[$r['id']])) return;
+        $seen[$r['id']] = true;
+        $out[] = ['repo' => $r['owner'] . '/' . $r['name'], 'head' => $r['head_commit'], 'private' => (bool)$r['is_private'],
+                  'description' => $r['description'], 'updated_at' => (int)$r['updated_at'],
+                  'access' => $access,                 // owner / admin / write / read
+                  'kind' => $kind,                     // mine / shared / public
+                  'can_push' => $access !== 'read'];
+    };
+    foreach (all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id WHERE r.owner_id=? ORDER BY r.updated_at DESC', [$u['id']]) as $r)
+        $add($r, 'owner', 'mine');
+    foreach (all('SELECT r.*, u.username AS owner, m.access FROM repo_members m JOIN repos r ON r.id=m.repo_id JOIN users u ON u.id=r.owner_id
+                  WHERE m.user_id=? ORDER BY r.updated_at DESC', [$u['id']]) as $r)
+        $add($r, $u['role'] === 'admin' ? 'admin' : ($r['access'] === 'write' ? 'write' : 'read'), 'shared');
+    if ($u['role'] === 'admin')
+        foreach (all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id ORDER BY r.updated_at DESC') as $r) $add($r, 'admin', 'mine');
+    foreach (all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id WHERE r.is_private = 0 ORDER BY r.updated_at DESC LIMIT 300') as $r)
+        $add($r, 'read', 'public');
+    api_out(['ok' => true, 'repos' => $out]);
 }
 
 function run_api(): void {
@@ -1497,7 +1534,7 @@ function do_create_repo(): void {
 function do_repo_toggle(): void {
     $repo = resolve_repo($_POST['name'] ?? '');
     $u = current_user();
-    if (!$repo || !can_push($repo, $u)) redirect(url('home'));
+    if (!$repo || !can_manage($repo, $u)) redirect(url('home'));
     q('UPDATE repos SET is_private = 1 - is_private WHERE id = ?', [$repo['id']]);
     redirect(url('repo', ['name' => $repo['owner'] . '/' . $repo['name']]));
 }
@@ -1505,7 +1542,7 @@ function do_repo_toggle(): void {
 function do_repo_delete(): void {
     $repo = resolve_repo($_POST['name'] ?? '');
     $u = current_user();
-    if (!$repo || !can_push($repo, $u)) redirect(url('home'));
+    if (!$repo || !can_manage($repo, $u)) redirect(url('home'));
     q('DELETE FROM repos WHERE id = ?', [$repo['id']]);
     flash('Repository deleted.');
     redirect(url('home'));
@@ -1602,7 +1639,8 @@ function repo_card(array $r): void {
     $st = repo_stats((int)$r['id']);
     $full = $r['owner'] . '/' . $r['name'];
     echo '<div class="card"><div class="cardhead"><a href="' . e(url('repo', ['name' => $full])) . '">' . e($full) . '</a>'
-       . ($r['is_private'] ? ' <span class="badge">private</span>' : '') . '</div>'
+       . ($r['is_private'] ? ' <span class="badge">private</span>' : '')
+       . (isset($r['access']) ? ' <span class="badge">' . ($r['access'] === 'write' ? 'read + write' : 'read only') . '</span>' : '') . '</div>'
        . '<div class="desc">' . e($r['description'] ?: '') . '</div>'
        . '<div class="meta">' . $st['files'] . ' files &middot; ' . $st['commits'] . ' commits &middot; ' . fmt_bytes($st['bytes'])
        . ' &middot; updated ' . timeago((int)$r['updated_at']) . '</div></div>';
@@ -1619,6 +1657,13 @@ function view_home(): void {
         if (!$mine) echo '<div class="panel">No repositories yet. <a href="?r=new">Create one</a>.</div>';
         foreach ($mine as $r) repo_card($r);
         echo '</div>';
+        $shared = all('SELECT r.*, u.username AS owner, m.access FROM repo_members m JOIN repos r ON r.id = m.repo_id
+                       JOIN users u ON u.id = r.owner_id WHERE m.user_id = ? ORDER BY r.updated_at DESC', [$u['id']]);
+        if ($shared) {
+            echo '<h2 class="sub">Shared with you</h2><div class="grid">';
+            foreach ($shared as $r) repo_card($r);
+            echo '</div>';
+        }
     }
     $pub = all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id
                 WHERE r.is_private = 0 ORDER BY r.updated_at DESC LIMIT 30');
@@ -1701,10 +1746,18 @@ function view_repo(): void {
        . '<a class="btn small secondary" href="' . e(url('export', ['name' => $full])) . '" title="One .sqlite file with every commit and every version of every file">Download with history</a> ';
     $nd = count(dup_groups((int)$repo['id']));
     if ($nd) echo '<a class="btn small secondary" href="' . e(url('dups', ['name' => $full])) . '">Duplicates (' . $nd . ')</a> ';
+    $acc = repo_access($repo, $u);
+    if ($acc === 'read' || $acc === 'write')
+        echo '<span class="pill ok" title="Shared with you by ' . e($repo['owner']) . '">shared with you: ' . ($acc === 'write' ? 'read + write' : 'read only') . '</span> '
+           . post_button('members', ['name' => $full, 'act' => 'leave'], 'Leave', 'btn small secondary', 'Remove yourself from ' . $full . '?') . ' ';
     if (can_push($repo, $u)) {
         echo '<a class="btn small" href="' . e(url('upload', ['name' => $full, 'path' => $here])) . '">Upload files</a> '
            . '<a class="btn small" href="' . e(url('edit', ['name' => $full, 'path' => $here, 'new' => 1])) . '">New file</a> '
            . '<a class="btn small" href="' . e(url('patch', ['name' => $full])) . '">Apply patch</a> ';
+    }
+    if (can_manage($repo, $u)) {
+        $nm = (int)val('SELECT COUNT(*) FROM repo_members WHERE repo_id = ?', [$repo['id']]);
+        echo '<a class="btn small secondary" href="' . e(url('members', ['name' => $full])) . '">Collaborators (' . $nm . ')</a> ';
         echo '<form method="post" action="?r=repo_toggle" class="inline">' . csrf_field()
            . '<input type="hidden" name="name" value="' . e($full) . '">'
            . '<button class="btn small" type="submit">' . ($repo['is_private'] ? 'Make public' : 'Make private') . '</button></form> '
@@ -1997,7 +2050,8 @@ function view_search(): void {
             $repos = all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id ORDER BY r.updated_at DESC LIMIT 40');
         } elseif ($u) {
             $repos = all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id
-                          WHERE r.is_private = 0 OR r.owner_id = ? ORDER BY r.updated_at DESC LIMIT 40', [$u['id']]);
+                          WHERE r.is_private = 0 OR r.owner_id = ? OR r.id IN (SELECT repo_id FROM repo_members WHERE user_id = ?)
+                          ORDER BY r.updated_at DESC LIMIT 40', [$u['id'], $u['id']]);
         } else {
             $repos = all('SELECT r.*, u.username AS owner FROM repos r JOIN users u ON u.id=r.owner_id
                           WHERE r.is_private = 0 ORDER BY r.updated_at DESC LIMIT 40');
@@ -2436,6 +2490,79 @@ function serve_export(): void {
     exit;
 }
 
+/* ---- collaborators (shared access) ---- */
+
+function view_members(): void {
+    $repo = resolve_repo($_GET['name'] ?? '');
+    $u = current_user();
+    if (!$repo || !can_manage($repo, $u)) not_found();
+    $full = repo_full($repo);
+    $rows = all('SELECT m.user_id, m.access, m.added_at, u.username, u.status FROM repo_members m JOIN users u ON u.id = m.user_id
+                 WHERE m.repo_id = ? ORDER BY u.username COLLATE NOCASE', [$repo['id']]);
+    page_head('Collaborators - ' . $full);
+    breadcrumbs($repo['owner'], $repo['name'], '');
+    echo '<h1>Collaborators</h1>'
+       . '<div class="panel"><p><b>Read</b>: browse, search, download (ZIP / with history) and clone / pull with the client'
+       . ($repo['is_private'] ? ' - also while the repository is private' : '') . '.<br>'
+       . '<b>Read + write</b>: also push, upload, edit, apply patches, revert, roll back and restore. Their commits show their own name.<br>'
+       . 'Only you' . ($u['role'] === 'admin' && (int)$u['id'] !== (int)$repo['owner_id'] ? ' (admin) and the owner' : ' (and admins)')
+       . ' can change collaborators, make the repository public / private, or delete it.</p></div>';
+    echo '<div class="panel pad0"><table class="list"><tr><th>User</th><th>Access</th><th>Added</th><th></th></tr>';
+    if (!$rows) echo '<tr><td colspan="4" class="muted">Nobody yet - add someone below.</td></tr>';
+    foreach ($rows as $m) {
+        echo '<tr><td>' . e($m['username']) . ($m['status'] !== 'active' ? ' <span class="badge">disabled</span>' : '') . '</td><td>'
+           . '<form method="post" action="?r=members" class="inline">' . csrf_field()
+           . '<input type="hidden" name="name" value="' . e($full) . '"><input type="hidden" name="act" value="set">'
+           . '<input type="hidden" name="user_id" value="' . (int)$m['user_id'] . '">'
+           . '<select name="access" onchange="this.form.submit()">'
+           . '<option value="read"' . ($m['access'] === 'read' ? ' selected' : '') . '>Read</option>'
+           . '<option value="write"' . ($m['access'] === 'write' ? ' selected' : '') . '>Read + write</option></select>'
+           . '<noscript><button class="btn small" type="submit">Save</button></noscript></form></td>'
+           . '<td>' . timeago((int)$m['added_at']) . '</td><td class="acts">'
+           . post_button('members', ['name' => $full, 'act' => 'remove', 'user_id' => $m['user_id']], 'Remove', 'btn small danger', 'Remove ' . $m['username'] . ' from ' . $full . '?')
+           . '</td></tr>';
+    }
+    echo '</table></div>'
+       . '<div class="panel"><h2 class="sub">Add a collaborator</h2><form method="post" action="?r=members">' . csrf_field()
+       . '<input type="hidden" name="name" value="' . e($full) . '"><input type="hidden" name="act" value="add">'
+       . '<label>Username <input type="text" name="username" required maxlength="64" autocomplete="off"></label>'
+       . '<label>Access <select name="access"><option value="read">Read</option><option value="write">Read + write</option></select></label>'
+       . '<button class="btn" type="submit">Add</button></form></div>';
+    page_foot();
+}
+
+function do_members(): void {
+    $repo = resolve_repo($_POST['name'] ?? '');
+    $u = current_user();
+    if (!$repo) redirect(url('home'));
+    $full = repo_full($repo);
+    $act = (string)($_POST['act'] ?? '');
+    if ($act === 'leave') {                                  // a collaborator removing themselves
+        q('DELETE FROM repo_members WHERE repo_id = ? AND user_id = ?', [$repo['id'], $u['id']]);
+        flash('You left ' . $full . '.');
+        redirect(url('home'));
+    }
+    if (!can_manage($repo, $u)) not_found();
+    $access = ($_POST['access'] ?? '') === 'write' ? 'write' : 'read';
+    $label = $access === 'write' ? 'read + write' : 'read';
+    if ($act === 'add') {
+        $who = one('SELECT * FROM users WHERE username = ?', [trim((string)($_POST['username'] ?? ''))]);
+        if (!$who) flash('There is no user with that name.', 'err');
+        elseif ((int)$who['id'] === (int)$repo['owner_id']) flash($who['username'] . ' owns this repository already.', 'err');
+        else {
+            q('INSERT OR REPLACE INTO repo_members (repo_id, user_id, access, added_at) VALUES (?, ?, ?, ?)', [$repo['id'], $who['id'], $access, time()]);
+            flash($who['username'] . ' can now ' . ($access === 'write' ? 'read and write' : 'read') . ' ' . $full . '.');
+        }
+    } elseif ($act === 'set') {
+        q('UPDATE repo_members SET access = ? WHERE repo_id = ? AND user_id = ?', [$access, $repo['id'], (int)($_POST['user_id'] ?? 0)]);
+        flash('Access changed to ' . $label . '.');
+    } elseif ($act === 'remove') {
+        q('DELETE FROM repo_members WHERE repo_id = ? AND user_id = ?', [$repo['id'], (int)($_POST['user_id'] ?? 0)]);
+        flash('Collaborator removed.');
+    }
+    redirect(url('members', ['name' => $full]));
+}
+
 /* ---- admin ---- */
 
 function admin_tabs(string $cur): void {
@@ -2553,6 +2680,7 @@ switch ($r) {
     case 'repo':        view_repo(); break;
     case 'repo_toggle': require_login(); if (is_post()) do_repo_toggle(); else redirect(url('home')); break;
     case 'repo_delete': require_login(); if (is_post()) do_repo_delete(); else redirect(url('home')); break;
+    case 'members':     require_login(); post_or_view('do_members', 'view_members'); break;
     case 'history':     view_history(); break;
     case 'commit':      view_commit(); break;
     case 'search':      view_search(); break;
