@@ -68,6 +68,7 @@
 #include <QHBoxLayout>
 #include <QHash>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -815,7 +816,7 @@ protected:
 
 private:
     struct Item {
-        QString path, action;
+        QString path, action, from;          // from: the old path of a 'move'
         QByteArray content, oldContent;
         QString oldSha, newSha;
         bool needFetch = false;
@@ -1347,6 +1348,13 @@ private:
             menu.addAction(QLatin1String("Show folder"), [this, first]() {
                 QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(localFile(first)).absolutePath()));
             });
+            if (QFileInfo(localFile(first)).isFile())
+                menu.addAction(QLatin1String("Rename / move..."), [this, first]() {
+                    bool ok = false;
+                    const QString to = QInputDialog::getText(this, QLatin1String("Rename / move"), QLatin1String("New path (inside the repository folder):"),
+                                                             QLineEdit::Normal, first, &ok).trimmed();
+                    if (ok && !to.isEmpty() && to != first) renameLocal(first, to);
+                });
             if (state != QLatin1String("new"))
                 menu.addAction(QLatin1String("File history"), [this, first]() {
                     m_histPath = first;
@@ -1355,6 +1363,22 @@ private:
                 });
         }
         menu.exec(m_tree->viewport()->mapToGlobal(pt));
+    }
+
+    // rename / move a file in the local folder; Push then sends it to the server as one move (its history follows it there)
+    bool renameLocal(const QString &from, const QString &toIn) {
+        QString to = QDir::cleanPath(QString(toIn).replace(QLatin1Char('\\'), QLatin1Char('/')));
+        while (to.startsWith(QLatin1Char('/'))) to.remove(0, 1);
+        if (to.isEmpty() || to == QLatin1String(".") || to.startsWith(QLatin1String("../")) || to == QLatin1String("..") || to.startsWith(QLatin1String(".vault"))) {
+            QMessageBox::warning(this, QLatin1String("Rename / move"), QLatin1String("That path is not inside the repository folder.")); return false;
+        }
+        const QString src = localFile(from), dstf = localFile(to);
+        if (QFileInfo(dstf).exists()) { QMessageBox::warning(this, QLatin1String("Rename / move"), to + QLatin1String(" already exists.")); return false; }
+        QDir().mkpath(QFileInfo(dstf).absolutePath());
+        if (!QFile::rename(src, dstf)) { QMessageBox::warning(this, QLatin1String("Rename / move"), QLatin1String("Couldn't rename ") + from + QLatin1String(".")); return false; }
+        log(QLatin1String("renamed ") + from + QLatin1String(" -> ") + to + QLatin1String(" here - Push sends it as a move"));
+        doScan(true);
+        return true;
     }
 
     void resolveConflicts(const QStringList &paths, bool keepMine) {
@@ -1447,7 +1471,7 @@ private:
                 log(QLatin1String("First pull into a folder that already has files: files that differ from the server are kept and marked CONFLICT."));
         }
         log(QLatin1String("Pulling..."));
-        m_api->getJson(P({kv("a", QLatin1String("pull")), kv("repo", repo()), kv("base", base)}),
+        m_api->getJson(P({kv("a", QLatin1String("pull")), kv("repo", repo()), kv("base", base), kv("moves", QLatin1String("1"))}),
             [this, st, base, then](bool ok, const QJsonDocument &d, const QByteArray &raw) {
             if (!ok || !d.object().value(QLatin1String("ok")).toBool()) { logErr(d, raw); return; }
             const QJsonObject p = d.object();
@@ -1482,6 +1506,32 @@ private:
         // "edited" = differs from what we last got from the server (or was deleted here)
         const bool edited = exists ? (baseSha.isEmpty() || localSha != baseSha) : !baseSha.isEmpty();
 
+        if (action == QLatin1String("move")) {
+            const QString from = c.value(QLatin1String("from")).toString();
+            if (from.isEmpty() || from.contains(QLatin1String("..")) || from.startsWith(QLatin1String(".vault/"))) {
+                log(QLatin1String("skipped unsafe move from server: ") + from); ++m_pull.problems; pullStep(i + 1); return;
+            }
+            const QString ffp = localFile(from);
+            if (QFileInfo(ffp).isFile() && !QFileInfo(fp).exists()) {
+                QDir().mkpath(QFileInfo(fp).absolutePath());
+                if (QFile::rename(ffp, fp)) { ++m_pull.applied; log(QLatin1String("moved ") + from + QLatin1String(" -> ") + path + QLatin1String(" (renamed on the server)")); }
+                else { log(QLatin1String("couldn't move ") + from + QLatin1String(" -> ") + path); ++m_pull.problems; }
+            } else if (QFileInfo(ffp).isFile()) {
+                log(QLatin1String("can't move ") + from + QLatin1String(" -> ") + path + QLatin1String(": ") + path + QLatin1String(" already exists here - both kept"));
+                ++m_pull.problems;
+            }
+            if (QFileInfo(cacheFile(from)).isFile()) {
+                QDir().mkpath(QFileInfo(cacheFile(path)).absolutePath()); QFile::remove(cacheFile(path)); QFile::rename(cacheFile(from), cacheFile(path));
+            }
+            const QString was = m_pull.oldFiles.value(from).toString();
+            m_pull.oldFiles.remove(from); m_pull.files.remove(from);
+            if (!was.isEmpty()) { m_pull.oldFiles[path] = was; m_pull.files[path] = was; }
+            if (m_pull.conflicts.contains(from)) {
+                m_pull.conflicts.remove(from); m_pull.conflicts.insert(path); QFile::rename(conflictFile(from), conflictFile(path));
+            }
+            pullStep(i + 1);
+            return;
+        }
         if (action == QLatin1String("delete")) {
             m_pull.files.remove(path);
             QFile::remove(cacheFile(path));
@@ -1642,13 +1692,31 @@ private:
                 m_items.append(it);
             }
             if (m_items.isEmpty()) { log(QLatin1String("Nothing to push.")); return; }
-            int nc = 0, nm = 0, nd = 0;
+            {   // renames: a new file with exactly the content of a tracked file that is gone here travels as ONE move
+                QHash<QString, QString> goneBySha;          // sha -> tracked path missing here
+                for (QJsonObject::const_iterator g = stFiles.begin(); g != stFiles.end(); ++g)
+                    if (!QFileInfo(localFile(g.key())).exists() && !goneBySha.contains(g.value().toString())) goneBySha.insert(g.value().toString(), g.key());
+                QSet<QString> movedFrom;
+                for (int i = 0; i < m_items.size(); ++i) {
+                    Item &it = m_items[i];
+                    if (it.action != QLatin1String("create")) continue;
+                    const QString from = goneBySha.value(it.newSha);
+                    if (from.isEmpty() || movedFrom.contains(from)) continue;
+                    it.action = QLatin1String("move"); it.from = from; it.oldSha = it.newSha; it.blob = false;
+                    movedFrom.insert(from);
+                }
+                for (int i = m_items.size() - 1; i >= 0; --i)        // the delete of a moved file is part of the move
+                    if (m_items[i].action == QLatin1String("delete") && movedFrom.contains(m_items[i].path)) m_items.removeAt(i);
+            }
+            int nc = 0, nm = 0, nd = 0, nv = 0;
             for (int i = 0; i < m_items.size(); ++i) {
                 if (m_items[i].action == QLatin1String("create")) ++nc;
                 else if (m_items[i].action == QLatin1String("modify")) ++nm;
+                else if (m_items[i].action == QLatin1String("move")) ++nv;
                 else ++nd;
             }
-            log(QString(QLatin1String("Pushing %1 new, %2 modified, %3 deleted...")).arg(nc).arg(nm).arg(nd));
+            log(QString(QLatin1String("Pushing %1 new, %2 modified, %3 deleted%4...")).arg(nc).arg(nm).arg(nd)
+                .arg(nv ? QString(QLatin1String(", %1 renamed/moved")).arg(nv) : QString()));
             resolveOldContents(0, head, msg);
         });
     }
@@ -1708,6 +1776,9 @@ private:
                 f[QLatin1String("new_sha")]     = it.newSha;
             } else if (it.action == QLatin1String("delete")) {
                 f[QLatin1String("old_sha")] = it.oldSha;
+            } else if (it.action == QLatin1String("move")) {   // renamed: the server keeps it as a move (history follows)
+                f[QLatin1String("from")] = it.from;
+                f[QLatin1String("old_sha")] = it.oldSha;
             } else {                                        // modify
                 f[QLatin1String("old_sha")] = it.oldSha;
                 f[QLatin1String("new_sha")] = it.newSha;
@@ -1739,7 +1810,10 @@ private:
             for (int i = 0; i < m_items.size(); ++i) {      // our state = old state + what we just pushed
                 const Item &it = m_items[i];
                 if (it.action == QLatin1String("delete")) { QFile::remove(cacheFile(it.path)); files.remove(it.path); }
-                else { writeFile(cacheFile(it.path), it.content); files[it.path] = it.newSha; }
+                else {
+                    if (it.action == QLatin1String("move")) { QFile::remove(cacheFile(it.from)); files.remove(it.from); }
+                    writeFile(cacheFile(it.path), it.content); files[it.path] = it.newSha;
+                }
             }
             saveState(commit, files, stateConflicts(st));
             log(QString(QLatin1String("Push OK - commit %1 (%2 file(s)).")).arg(commit.left(10)).arg(m_items.size()));

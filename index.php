@@ -252,6 +252,8 @@ function db(): PDO {
         INSERT OR IGNORE INTO settings (key, value) VALUES ('notice', '');
         ");
         $cols = array_column($pdo->query('PRAGMA table_info(file_versions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        foreach (['moved_from', 'moved_to'] as $mc)                                   // renames: where a file came from / went
+            if (!in_array($mc, $cols, true)) $pdo->exec("ALTER TABLE file_versions ADD COLUMN $mc TEXT");
         if (!in_array('base_id', $cols, true)) {
             $pdo->exec('ALTER TABLE file_versions ADD COLUMN base_id INTEGER');          // NULL = full copy
             $pdo->exec('ALTER TABLE file_versions ADD COLUMN chain INTEGER NOT NULL DEFAULT 0'); // diffs since the last full copy
@@ -765,7 +767,95 @@ function apply_push_file(array $repo, array $f, string $commitHash): string {
         return $path;
     }
 
-    throw new ApiError(400, "unknown action: $action (use create|modify|delete)");
+    if ($action === 'move') {                       // a rename, kept as one (the history follows the file)
+        $from = normalize_path($f['from'] ?? '');
+        if ($from === '' || $from === $path) throw new ApiError(400, "move: invalid 'from' for $path");
+        move_one($repo, $commitHash, $from, $path, (string)($f['old_sha'] ?? ''));
+        return $path;
+    }
+
+    throw new ApiError(400, "unknown action: $action (use create|modify|delete|move)");
+}
+
+/* ============================ RENAME / MOVE ===============================
+   A move is stored as what it is: the old path gets a 'delete' row that says where the file went
+   (moved_to), the new path a 'create' row that says where it came from (moved_from) and reuses the old
+   content (a reference to the old version - nothing is stored twice). Everything that reads trees, ZIPs
+   and pulls keeps working; the file history and the sync client follow the move. */
+function move_one(array $repo, string $commitHash, string $from, string $to, string $oldSha = ''): void {
+    $row = one('SELECT * FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $from]);
+    if (!$row) throw new ApiError(404, "not on server: $from");
+    if ($oldSha !== '' && $oldSha !== $row['sha']) throw new ApiError(409, "server changed, re-pull: $from");
+    if (one('SELECT 1 FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $to])) throw new ApiError(409, "already exists: $to");
+    $vid = (int)$row['version_id']; $now = time();
+    $old = file_content_at($vid);
+    if ($old === null) throw new ApiError(500, "can't read $from");
+    q('INSERT INTO file_versions (repo_id,commit_hash,path,action,content,diff,sha,size,created_at,base_id,chain,moved_to) VALUES (?,?,?,?,NULL,NULL,NULL,NULL,?,NULL,0,?)',
+      [$repo['id'], $commitHash, $from, 'delete', $now, $to]);
+    $chain = (int)val('SELECT chain FROM file_versions WHERE id = ?', [$vid]);
+    $same = apply_unified_diff($old, []);                       // a reference must give back exactly the same bytes
+    $ref = $chain + 1 < KEYFRAME_EVERY && $same['ok'] && $same['text'] === $old;
+    q('INSERT INTO file_versions (repo_id,commit_hash,path,action,content,diff,sha,size,created_at,base_id,chain,moved_from) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+      [$repo['id'], $commitHash, $to, 'create', $ref ? null : enc_data($old), $ref ? enc_data('') : null, $row['sha'], (int)$row['size'], $now,
+       $ref ? $vid : null, $ref ? $chain + 1 : 0, $from]);
+    $nv = (int)db()->lastInsertId();
+    q('DELETE FROM files WHERE id = ?', [$row['id']]);
+    upsert_file((int)$repo['id'], $to, $nv, (string)$row['sha'], (int)$row['size']);
+}
+// [['from' => .., 'to' => ..], ...] files or whole folders -> [[fromFile, toFile], ...]
+function plan_moves(array $repo, array $moves): array {
+    $cur = current_tree((int)$repo['id']); $out = []; $src = []; $dst = [];
+    foreach ($moves as $m) {
+        if (!is_array($m)) throw new ApiError(400, 'bad move entry');
+        $from = normalize_path((string)($m['from'] ?? '')); $to = normalize_path((string)($m['to'] ?? ''));
+        if ($from === '' || $to === '') throw new ApiError(400, 'invalid path');
+        if ($from === $to) throw new ApiError(400, "same path: $from");
+        if (isset($cur[$from])) $pairs = [[$from, $to]];
+        else {
+            if (strpos($to . '/', $from . '/') === 0) throw new ApiError(400, "can't move a folder into itself: $from -> $to");
+            $pairs = [];
+            foreach ($cur as $p => $_) if (strpos($p, $from . '/') === 0) $pairs[] = [$p, $to . substr($p, strlen($from))];
+            if (!$pairs) throw new ApiError(404, "not on server: $from");
+        }
+        foreach ($pairs as [$a, $b]) {
+            if (isset($src[$a])) throw new ApiError(400, "moved twice: $a");
+            if (isset($dst[$b])) throw new ApiError(409, "two files would end up at $b");
+            if (isset($cur[$b])) throw new ApiError(409, "already exists: $b");
+            $src[$a] = true; $dst[$b] = true; $out[] = [$a, $b];
+        }
+    }
+    return $out;
+}
+function moves_message(array $moves, array $pairs): string {
+    if (count($moves) === 1) return 'Move ' . normalize_path((string)$moves[0]['from']) . ' -> ' . normalize_path((string)$moves[0]['to']);
+    return 'Move ' . count($pairs) . ' files';
+}
+function commit_moves(array $repo, array $u, string $message, array $pairs, ?string $base = null): string {
+    $own = !db()->inTransaction(); if ($own) db()->beginTransaction();
+    try {
+        $head = val('SELECT head_commit FROM repos WHERE id = ?', [$repo['id']]);
+        if ($base !== null && ($base === '' ? $head !== null : $base !== $head)) throw new ApiError(409, 'base mismatch: server head is ' . ($head ?? 'null') . ' — pull and retry');
+        $hash = bin2hex(random_bytes(20));
+        q('INSERT INTO commits (repo_id,hash,parent,user_id,message,created_at) VALUES (?,?,?,?,?,?)', [$repo['id'], $hash, $head, $u['id'], $message, time()]);
+        foreach ($pairs as [$a, $b]) move_one($repo, $hash, $a, $b);
+        q('UPDATE repos SET head_commit = ?, updated_at = ? WHERE id = ?', [$hash, time(), $repo['id']]);
+        if ($own) db()->commit();
+        return $hash;
+    } catch (Throwable $e) { if ($own && db()->inTransaction()) db()->rollBack(); throw $e; }
+}
+function api_move(?array $u): void {     // POST JSON {repo, moves:[{from,to}], message?, base_commit?} - files or whole folders, one commit
+    if (!$u) api_err(401, 'auth required');
+    $p = json_decode((string)file_get_contents('php://input', false, null, 0, 1048576), true);
+    if (!is_array($p)) api_err(400, 'invalid JSON');
+    try {
+        $repo = require_repo((string)($p['repo'] ?? ''), $u, 'push');
+        $moves = $p['moves'] ?? [];
+        if (!is_array($moves) || !$moves || count($moves) > 1000) throw new ApiError(400, 'moves: 1 to 1000 entries of {from, to}');
+        $pairs = plan_moves($repo, $moves);
+        $msg = str_cut(trim((string)($p['message'] ?? '')), 1000);
+        $hash = commit_moves($repo, $u, $msg !== '' ? $msg : moves_message($moves, $pairs), $pairs, isset($p['base_commit']) ? (string)$p['base_commit'] : null);
+        api_out(['ok' => true, 'commit' => $hash, 'moved' => array_map(function ($x) { return ['from' => $x[0], 'to' => $x[1]]; }, $pairs)]);
+    } catch (ApiError $e) { api_err($e->code, $e->getMessage()); }
 }
 
 function api_push(?array $u): void {
@@ -844,8 +934,29 @@ function api_pull(?array $u): void {
             $hashes = array_column($chain, 'hash');
             $ph = implode(',', array_fill(0, count($hashes), '?'));
             $paths = all("SELECT DISTINCT path FROM file_versions WHERE repo_id = ? AND commit_hash IN ($ph)", array_merge([$repo['id']], $hashes));
+            $atBase = function (string $p) use ($repo, $baseCommit) {
+                return one('SELECT fv.* FROM file_versions fv JOIN commits c ON c.hash=fv.commit_hash
+                            WHERE fv.repo_id=? AND fv.path=? AND c.id <= ? ORDER BY c.id DESC, fv.id DESC LIMIT 1', [$repo['id'], $p, $baseCommit['id']]);
+            };
+            $origin = [];                         // moved path -> the path it had at the client's base (A -> B -> C gives C <- A)
+            // only clients that understand 'move' get moves (&moves=1); older clients keep getting delete + create
+            if (!empty($_GET['moves'])) foreach (all("SELECT fv.path, fv.moved_from FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
+                          WHERE fv.repo_id = ? AND fv.moved_from IS NOT NULL AND fv.commit_hash IN ($ph) ORDER BY c.id, fv.id", array_merge([$repo['id']], $hashes)) as $m) {
+                $src = $origin[$m['moved_from']] ?? $m['moved_from']; unset($origin[$m['moved_from']]); $origin[$m['path']] = $src;
+            }
+            $skipPath = []; $movedBase = [];
+            foreach ($origin as $to => $from) {
+                $curTo = one('SELECT sha FROM files WHERE repo_id=? AND path=?', [$repo['id'], $to]);
+                $fromV = $atBase($from); $toV = $atBase($to);
+                if ($curTo === null || $fromV === null || $fromV['action'] === 'delete' || ($toV !== null && $toV['action'] !== 'delete')) continue;
+                if (one('SELECT 1 FROM files WHERE repo_id=? AND path=?', [$repo['id'], $from])) continue;     // the old path is in use again: not a plain move
+                $changes[] = ['action' => 'move', 'from' => $from, 'path' => $to, 'old_sha' => $fromV['sha'], 'new_sha' => $curTo['sha']];
+                $skipPath[$from] = true;
+                if ($fromV['sha'] === $curTo['sha']) $skipPath[$to] = true; else $movedBase[$to] = $fromV;   // changed too: a diff against the moved file follows
+            }
             foreach ($paths as $pr) {
                 $path = $pr['path'];
+                if (isset($skipPath[$path])) continue;
                 $cur = one('SELECT f.* FROM files f WHERE f.repo_id=? AND f.path=?', [$repo['id'], $path]);
                 if ($cur !== null && (int)$cur['size'] > INLINE_MAX_BYTES) {     // big: the client downloads it on its own
                     $changes[] = ['action' => 'modify', 'path' => $path, 'fetch' => true, 'size' => (int)$cur['size'], 'new_sha' => $cur['sha']];
@@ -855,6 +966,7 @@ function api_pull(?array $u): void {
                 $oldV = one('SELECT fv.* FROM file_versions fv JOIN commits c ON c.hash=fv.commit_hash
                              WHERE fv.repo_id=? AND fv.path=? AND c.id <= ? ORDER BY c.id DESC, fv.id DESC LIMIT 1',
                             [$repo['id'], $path, $baseCommit['id']]);
+                if (isset($movedBase[$path])) $oldV = $movedBase[$path];
                 if ($cur === null) {
                     if ($oldV !== null) $changes[] = ['action' => 'delete', 'path' => $path];
                 } elseif ($oldV === null || $oldV['action'] === 'delete') {
@@ -919,6 +1031,7 @@ function api_commit(?array $u): void {
         $files = [];
         foreach (all('SELECT * FROM file_versions WHERE repo_id=? AND commit_hash=? ORDER BY path', [$repo['id'], $c['hash']]) as $v) {
             $f = ['path' => $v['path'], 'action' => $v['action'], 'version_id' => (int)$v['id'],
+                  'moved_from' => $v['moved_from'] ?? null, 'moved_to' => $v['moved_to'] ?? null,
                   'diff' => $v['diff'] !== null ? dec_data($v['diff']) : null, 'binary' => false];
             if ($v['action'] !== 'delete' && $f['diff'] === null && (int)$v['size'] <= 262144) {
                 $txt = (string)file_content_at((int)$v['id']);
@@ -993,6 +1106,7 @@ function run_api(): void {
         case 'apply_patch': api_apply_patch(api_user()); break;
         case 'archive':     api_archive(api_user()); break;
         case 'blob':        api_blob(api_user()); break;
+        case 'move':        api_move(api_user()); break;
         default:            api_err(400, 'unknown action');
     }
 }
@@ -1975,7 +2089,8 @@ function view_repo(): void {
     if (can_push($repo, $u)) {
         echo '<a class="btn small" href="' . e(url('upload', ['name' => $full, 'path' => $here])) . '">Upload files</a> '
            . '<a class="btn small" href="' . e(url('edit', ['name' => $full, 'path' => $here, 'new' => 1])) . '">New file</a> '
-           . '<a class="btn small" href="' . e(url('patch', ['name' => $full])) . '">Apply patch</a> ';
+           . '<a class="btn small" href="' . e(url('patch', ['name' => $full])) . '">Apply patch</a> '
+           . ($here !== '' ? '<a class="btn small secondary" href="' . e(url('move', ['name' => $full, 'path' => $here])) . '">Rename / move folder</a> ' : '');
     }
     if (can_manage($repo, $u)) {
         $nm = (int)val('SELECT COUNT(*) FROM repo_members WHERE repo_id = ?', [$repo['id']]);
@@ -2084,6 +2199,7 @@ function render_file(array $fileRow, string $path, string $full, ?array $editRep
        . '<a class="btn small" href="' . e(url('history', ['name' => $full, 'path' => $path])) . '">File history</a> '
        . ($editable ? '<a class="btn small" href="' . e(url('edit', ['name' => $full, 'path' => $path])) . '">Edit</a> ' : '')
        . ($editRepo !== null ? '<a class="btn small secondary" href="' . e(url('upload', ['name' => $full, 'path' => strpos($path, '/') !== false ? dirname($path) : ''])) . '">Upload new version</a> '
+                             . '<a class="btn small secondary" href="' . e(url('move', ['name' => $full, 'path' => $path])) . '">Rename / move</a> '
                              . post_button('file_delete', ['name' => $full, 'path' => $path], 'Delete', 'btn small danger', 'Delete ' . $path . '? (you can restore it from History)') . ' ' : '')
        . '<span class="meta">' . fmt_bytes((int)$fileRow['size']) . ' &middot; sha256 <code>' . e(substr((string)$fileRow['sha'], 0, 16)) . '&hellip;</code></span></div>';
     if (is_binary($content)) { echo '<div class="panel muted">Binary file &mdash; use Raw to download.</div>'; return; }
@@ -2129,18 +2245,31 @@ function view_history(): void {
     $rows = [];
     if ($path !== '') {
         $curVid = (int)val('SELECT version_id FROM files WHERE repo_id = ? AND path = ?', [$repo['id'], $path]);
-        $rows = all('SELECT fv.id, fv.action, fv.created_at, c.hash, c.message, u.username
-                     FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
-                     LEFT JOIN users u ON u.id = c.user_id
-                     WHERE fv.repo_id = ? AND fv.path = ? ORDER BY fv.id DESC LIMIT 200', [$repo['id'], $path]);
+        // the history follows the file back through renames: after its "moved from" version come the versions under its old name
+        $rows = []; $p = $path; $before = PHP_INT_MAX;
+        for ($hop = 0; $hop < 25 && $p !== '' && count($rows) < 200; $hop++) {
+            $part = all('SELECT fv.id, fv.action, fv.created_at, fv.moved_from, fv.moved_to, c.hash, c.message, u.username
+                         FROM file_versions fv JOIN commits c ON c.hash = fv.commit_hash
+                         LEFT JOIN users u ON u.id = c.user_id
+                         WHERE fv.repo_id = ? AND fv.path = ? AND fv.id < ? ORDER BY fv.id DESC LIMIT 200', [$repo['id'], $p, $before]);
+            $next = '';
+            foreach ($part as $v) {
+                if ($hop > 0 && $v['action'] === 'delete' && !empty($v['moved_to'])) continue;   // the "moved away" half of the same move
+                $v['_path'] = $p; $rows[] = $v;
+                if (!empty($v['moved_from'])) { $next = $v['moved_from']; $before = (int)$v['id']; break; }
+            }
+            $p = $next;
+        }
         echo '<tr><th colspan="5">History of ' . e($path) . '</th></tr>';
         foreach ($rows as $v) {
             $acts = '';
             if ($v['action'] !== 'delete') {
-                $acts .= '<a class="btn small secondary" href="' . e(url('repo', ['name' => $full, 'path' => $path, 'v' => $v['id']])) . '">View</a>';
+                $acts .= '<a class="btn small secondary" href="' . e(url('repo', ['name' => $full, 'path' => $v['_path'], 'v' => $v['id']])) . '">View</a>';
                 if ((int)$v['id'] === $curVid) $acts .= ' <span class="badge">current</span>';
-                elseif ($owner) $acts .= post_button('restore', ['name' => $full, 'vid' => $v['id']], 'Restore', 'btn small', 'Make this the current version of ' . $path . '?');
+                elseif ($owner && $v['_path'] === $path) $acts .= post_button('restore', ['name' => $full, 'vid' => $v['id']], 'Restore', 'btn small', 'Make this the current version of ' . $path . '?');
             }
+            if (!empty($v['moved_from'])) $v['message'] .= ' (moved here from ' . $v['moved_from'] . ')';
+            if ($v['_path'] !== $path) $v['message'] = '[' . $v['_path'] . '] ' . $v['message'];
             echo '<tr><td><a href="' . e(url('commit', ['name' => $full, 'hash' => $v['hash']])) . '"><code>' . e(substr($v['hash'], 0, 8)) . '</code></a></td>'
                . '<td>' . e($v['message']) . '</td><td>' . e($v['username'] ?? '?') . '</td>'
                . '<td class="num">' . timeago((int)$v['created_at']) . ' <span class="badge">' . e($v['action']) . '</span></td>'
@@ -2566,6 +2695,42 @@ function do_edit(): void {
     after_commit($repo, $res, '');
 }
 
+function view_move(): void {
+    $repo = owner_repo($_GET['name'] ?? '');
+    $full = repo_full($repo);
+    $path = normalize_path($_GET['path'] ?? '');
+    $tree = current_tree((int)$repo['id']);
+    $isFile = isset($tree[$path]);
+    $n = 0; if (!$isFile) foreach ($tree as $p => $_) if (strpos($p, $path . '/') === 0) $n++;
+    if ($path === '' || (!$isFile && $n === 0)) not_found();
+    page_head('Rename / move ' . $path . ' · ' . $full);
+    breadcrumbs($repo['owner'], $repo['name'], $path);
+    echo '<form method="post" action="?r=move">' . csrf_field()
+       . '<input type="hidden" name="name" value="' . e($full) . '"><input type="hidden" name="from" value="' . e($path) . '">'
+       . '<p>' . ($isFile ? 'File <b>' . e($path) . '</b>' : 'Folder <b>' . e($path) . '</b> (' . $n . ' file' . ($n === 1 ? '' : 's') . ')')
+       . ' - one commit; the history follows the file' . ($isFile ? '' : 's') . ', nothing is stored twice.</p>'
+       . '<label>New path <input name="to" required value="' . e($path) . '" placeholder="folder/new-name' . ($isFile ? '.txt' : '') . '" autofocus></label>'
+       . '<label>Commit message <input name="message" placeholder="Move ' . e($path) . ' -> ..."></label>'
+       . '<button class="btn" type="submit">Rename / move</button> <a class="btn secondary" href="' . e(url('repo', ['name' => $full, 'path' => $path])) . '">Cancel</a></form>';
+    page_foot();
+}
+function do_move(): void {
+    $repo = owner_repo($_POST['name'] ?? '');
+    $full = repo_full($repo);
+    $from = normalize_path($_POST['from'] ?? ''); $to = normalize_path($_POST['to'] ?? '');
+    try {
+        $moves = [['from' => $from, 'to' => $to]];
+        $pairs = plan_moves($repo, $moves);
+        $msg = str_cut(trim((string)($_POST['message'] ?? '')), 1000);
+        commit_moves($repo, current_user(), $msg !== '' ? $msg : moves_message($moves, $pairs), $pairs);
+        flash('Moved ' . $from . ' -> ' . $to . (count($pairs) > 1 ? ' (' . count($pairs) . ' files)' : '') . '.');
+        redirect(url('repo', ['name' => $full, 'path' => $to]));
+    } catch (ApiError $e) {
+        flash('Can\'t move: ' . $e->getMessage(), 'err');
+        redirect(url('move', ['name' => $full, 'path' => $from]));
+    }
+}
+
 function do_file_delete(): void {
     $repo = owner_repo($_POST['name'] ?? '');
     $path = normalize_path($_POST['path'] ?? '');
@@ -2926,6 +3091,7 @@ switch ($r) {
     case 'patch':       require_login(); if (is_post()) do_patch(); else view_patch(); break;
     case 'edit':        require_login(); post_or_view('do_edit', 'view_edit'); break;
     case 'file_delete': require_login(); if (is_post()) do_file_delete(); else redirect(url('home')); break;
+    case 'move':        require_login(); post_or_view('do_move', 'view_move'); break;
     case 'revert':      require_login(); if (is_post()) do_revert(); else redirect(url('home')); break;
     case 'rollback':    require_login(); if (is_post()) do_rollback(); else redirect(url('home')); break;
     case 'restore':     require_login(); if (is_post()) do_restore(); else redirect(url('home')); break;
